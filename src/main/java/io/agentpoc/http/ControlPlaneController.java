@@ -4,6 +4,8 @@ import io.agentpoc.domain.Contracts.*;
 import io.agentpoc.domain.Failure;
 import io.agentpoc.identity.FixtureIdentity;
 import io.agentpoc.task.TaskService;
+import io.agentpoc.graph.GraphService;
+import io.agentpoc.graph.GraphService.*;
 import org.springframework.http.ResponseEntity;
 import org.springframework.web.bind.annotation.*;
 import org.springframework.http.converter.HttpMessageNotReadableException;
@@ -14,9 +16,20 @@ import java.util.List;
 public class ControlPlaneController {
     private final TaskService tasks;
     private final FixtureIdentity identity;
-    public ControlPlaneController(TaskService tasks,FixtureIdentity identity){this.tasks=tasks;this.identity=identity;}
+    private final GraphService graphs;
+    public ControlPlaneController(TaskService tasks,FixtureIdentity identity,GraphService graphs){this.tasks=tasks;this.identity=identity;this.graphs=graphs;}
     private Principal caller(String token){return identity.authenticate(token,PrincipalType.AGENT);}
     private Principal worker(String token){return identity.authenticate(token,PrincipalType.WORKER);}
+
+    @PostMapping("/task-graphs")
+    public ResponseEntity<GraphAdmission> createGraph(@RequestHeader(value="Authorization",required=false) String auth,@RequestBody CreateGraph request){
+        GraphAdmission admission=graphs.admit(caller(auth),request);
+        return ResponseEntity.status(admission.replayed()?200:201).body(admission);
+    }
+    @GetMapping("/task-graphs/{graphId}")
+    public GraphView getGraph(@RequestHeader(value="Authorization",required=false) String auth,@PathVariable String graphId){
+        return graphs.get(caller(auth),graphId);
+    }
 
     @PostMapping("/tasks")
     public ResponseEntity<Admission> create(@RequestHeader(value="Authorization",required=false) String auth,@RequestBody CreateTask request){
@@ -28,8 +41,9 @@ public class ControlPlaneController {
         return tasks.get(caller(auth),taskId);
     }
     @PostMapping("/worker-leases:acquire")
-    public ResponseEntity<Lease> acquire(@RequestHeader(value="Authorization",required=false) String auth){
-        return tasks.acquire(worker(auth)).map(ResponseEntity::ok).orElseGet(()->ResponseEntity.noContent().build());
+    public ResponseEntity<Lease> acquire(@RequestHeader(value="Authorization",required=false) String auth,
+                                         @RequestParam(defaultValue="m1") String profile){
+        return tasks.acquire(worker(auth),profile).map(ResponseEntity::ok).orElseGet(()->ResponseEntity.noContent().build());
     }
     @PostMapping("/executions/{attemptId}/events")
     public CompletionReceipt complete(@RequestHeader(value="Authorization",required=false) String auth,@PathVariable String attemptId,@RequestBody Completion request){

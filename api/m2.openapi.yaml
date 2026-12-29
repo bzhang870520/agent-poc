@@ -1,0 +1,314 @@
+openapi: 3.1.0
+info:
+  title: Agent PoC control plane - M2 fixture
+  version: 0.2.0
+  description: Local synthetic proof of concept. Not production authentication or full v0.1 API.
+servers:
+  - url: http://127.0.0.1:8080
+security:
+  - fixtureBearer: []
+paths:
+  /v1/task-graphs:
+    post:
+      summary: Admit the fixed synthetic diamond graph or recover its existing submission
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/CreateGraph' }
+      responses:
+        '201':
+          description: Root and initial node durably admitted
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/GraphAdmission' }
+        '200':
+          description: Current graph projection for identical submission
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/GraphAdmission' }
+        '400': { description: Invalid input or reserved submission key }
+        '401': { description: Unauthenticated }
+        '403': { description: Admission denied }
+        '409': { description: Key reused with a different intent }
+  /v1/task-graphs/{graphId}:
+    get:
+      parameters:
+        - name: graphId
+          in: path
+          required: true
+          schema: { type: string }
+      responses:
+        '200':
+          description: Current root and node projections; only graph structure is revision 1
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/GraphView' }
+        '404': { description: Not found or not visible }
+  /v1/tasks:
+    post:
+      summary: Admit one synthetic task or recover an existing submission
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/CreateTask' }
+      responses:
+        '201':
+          description: Durably accepted
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Admission' }
+        '200':
+          description: Same submission key and intent
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Admission' }
+        '400': { description: Malformed input }
+        '401': { description: Unauthenticated }
+        '403': { description: Admission denied }
+        '409': { description: Key reused with different intent }
+        '422': { description: No compatible capability }
+  /v1/tasks/{taskId}:
+    get:
+      parameters:
+        - name: taskId
+          in: path
+          required: true
+          schema: { type: string }
+      responses:
+        '200':
+          description: Authorized current task
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Task' }
+        '404': { description: Task not found or not visible }
+  /v1/worker-leases:acquire:
+    post:
+      summary: Authorized fixture worker claims one queued task for its supported profile
+      parameters:
+        - name: profile
+          in: query
+          description: Fixture binding selector; not a grant of authority
+          schema: { type: string, enum: [m1, graph-v1], default: m1 }
+      responses:
+        '200':
+          description: Lease and attempt created
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Lease' }
+        '204': { description: Nothing claimable for this profile }
+        '400': { description: Unknown profile }
+        '403': { description: Not an authorized worker }
+  /v1/executions/{attemptId}/events:
+    post:
+      summary: Submit fixture completion; duplicate identical event is a replay
+      parameters:
+        - name: attemptId
+          in: path
+          required: true
+          schema: { type: string }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/Completion' }
+      responses:
+        '200':
+          description: Recorded or replayed completion
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/CompletionReceipt' }
+        '400': { description: Invalid fixture completion or output }
+        '404': { description: Attempt not visible }
+        '409': { description: Stale lease or inconsistent event }
+  /v1/artifacts/{artifactId}:
+    get:
+      parameters:
+        - name: artifactId
+          in: path
+          required: true
+          schema: { type: string }
+      responses:
+        '200':
+          description: Versioned synthetic result
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Artifact' }
+        '404': { description: Artifact not visible }
+  /v1/inbox:
+    get:
+      responses:
+        '200':
+          description: Authorized result envelopes, including independent delivery acknowledgment
+          content:
+            application/json:
+              schema:
+                type: array
+                items: { $ref: '#/components/schemas/InboxResult' }
+  /v1/inbox/{deliveryId}:ack:
+    post:
+      parameters:
+        - name: deliveryId
+          in: path
+          required: true
+          schema: { type: string }
+      responses:
+        '200':
+          description: Idempotently acknowledged result
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/InboxResult' }
+        '404': { description: Delivery not visible }
+components:
+  securitySchemes:
+    fixtureBearer: { type: http, scheme: bearer, description: Local synthetic fixture token only }
+  schemas:
+    CreateTask:
+      type: object
+      required: [requestedCapabilityId, capabilityVersion, inputArtifactRef, submissionKey]
+      properties:
+        requestedCapabilityId: { type: string, minLength: 1, maxLength: 128 }
+        capabilityVersion: { type: string, minLength: 1, maxLength: 128 }
+        inputArtifactRef: { type: string, example: 'artifact://input-01@v1' }
+        submissionKey: { type: string, minLength: 1, maxLength: 128 }
+    Task:
+      type: object
+      required: [controlTaskId, status, revision, capabilityId, capabilityVersion, inputArtifactRef, resolutionEvidenceId]
+      properties:
+        controlTaskId: { type: string }
+        status: { type: string, enum: [ACCEPTED, RUNNING, COMPLETED] }
+        revision: { type: integer, format: int64 }
+        capabilityId: { type: string }
+        capabilityVersion: { type: string }
+        inputArtifactRef: { type: string }
+        resolutionEvidenceId: { type: string }
+        artifactId: { type: [string, 'null'] }
+    Admission:
+      type: object
+      required: [task, replayed]
+      properties:
+        task: { $ref: '#/components/schemas/Task' }
+        replayed: { type: boolean }
+    Lease:
+      type: object
+      required: [attemptId, controlTaskId, workerId, leaseEpoch, expiresAt, capabilityId, capabilityVersion, inputArtifactRef]
+      properties:
+        attemptId: { type: string }
+        controlTaskId: { type: string }
+        workerId: { type: string }
+        leaseEpoch: { type: integer, format: int64 }
+        expiresAt: { type: string, format: date-time }
+        capabilityId: { type: string }
+        capabilityVersion: { type: string }
+        inputArtifactRef: { type: string }
+        graphWork:
+          oneOf:
+            - $ref: '#/components/schemas/GraphWork'
+            - type: 'null'
+    Completion:
+      type: object
+      required: [eventId, leaseEpoch, producerSequence, result]
+      properties:
+        eventId: { type: string, minLength: 1, maxLength: 128 }
+        leaseEpoch: { type: integer, minimum: 1 }
+        producerSequence: { type: integer, const: 1 }
+        result: { type: string, maxLength: 512 }
+        a2aReceipt:
+          description: Required for graph remote nodes; forbidden for local nodes and M1 tasks
+          oneOf:
+            - $ref: '#/components/schemas/A2AReceipt'
+            - type: 'null'
+
+    CompletionReceipt:
+      type: object
+      required: [controlTaskId, attemptId, taskRevision, replayed]
+      properties:
+        controlTaskId: { type: string }
+        attemptId: { type: string }
+        taskRevision: { type: integer, format: int64 }
+        replayed: { type: boolean }
+    Artifact:
+      type: object
+      required: [artifactId, version, contents]
+      properties:
+        artifactId: { type: string }
+        version: { type: integer }
+        contents: { type: string }
+    InboxResult:
+      type: object
+      required: [deliveryId, controlTaskId, artifactId, acknowledged]
+      properties:
+        deliveryId: { type: string }
+        controlTaskId: { type: string }
+        artifactId: { type: string }
+        acknowledged: { type: boolean }
+    CreateGraph:
+      type: object
+      required: [submissionKey, inputArtifactRef]
+      properties:
+        submissionKey: { type: string, minLength: 1, maxLength: 128, pattern: '^(?!internal:)[A-Za-z0-9._:-]+$' }
+        inputArtifactRef: { type: string, pattern: '^artifact://[A-Za-z0-9_-]{1,80}@v[1-9][0-9]{0,8}$' }
+    GraphAdmission:
+      type: object
+      required: [graph, replayed]
+      properties:
+        graph: { $ref: '#/components/schemas/GraphView' }
+        replayed: { type: boolean }
+    GraphView:
+      type: object
+      required: [graphId, rootTaskId, graphRevision, status, nodes, edges]
+      properties:
+        graphId: { type: string }
+        rootTaskId: { type: string }
+        graphRevision: { type: integer, const: 1 }
+        status: { type: string, enum: [RUNNING, COMPLETED] }
+        nodes:
+          type: array
+          items:
+            type: object
+            required: [nodeId, capabilityId, status]
+            properties:
+              nodeId: { type: string }
+              capabilityId: { type: string }
+              controlTaskId: { type: [string, 'null'] }
+              status: { type: string, enum: [WAITING, ACCEPTED, RUNNING, COMPLETED] }
+              artifactId: { type: [string, 'null'] }
+        edges:
+          type: array
+          items:
+            type: object
+            required: [sourceNodeId, targetNodeId, inputName]
+            properties:
+              sourceNodeId: { type: string }
+              targetNodeId: { type: string }
+              inputName: { type: string }
+    GraphWork:
+      type: object
+      required: [graphId, nodeId, inputs]
+      properties:
+        graphId: { type: string }
+        nodeId: { type: string }
+        inputs:
+          type: array
+          items:
+            type: object
+            required: [name, artifactId, version, contents]
+            properties:
+              name: { type: string }
+              artifactId: { type: string }
+              version: { type: integer, minimum: 1 }
+              contents: { type: string }
+    A2AReceipt:
+      type: object
+      required: [remoteAgentId, endpoint, skillId, cardDigest, messageId, responseKind]
+      properties:
+        remoteAgentId: { type: string }
+        endpoint: { type: string, format: uri }
+        skillId: { type: string }
+        cardDigest: { type: string, pattern: '^[a-f0-9]{64}$' }
+        messageId: { type: string }
+        remoteTaskId: { type: [string, 'null'] }
+        remoteContextId: { type: [string, 'null'] }
+        responseKind: { type: string, enum: [TASK, MESSAGE] }
+      description: Fixture worker report, not independent remote attestation; TASK requires remoteTaskId and remoteContextId.

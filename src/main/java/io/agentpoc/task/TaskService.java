@@ -2,6 +2,8 @@ package io.agentpoc.task;
 
 import io.agentpoc.domain.Contracts.*;
 import io.agentpoc.domain.Failure;
+import io.agentpoc.graph.GraphService;
+import tools.jackson.databind.ObjectMapper;
 import io.agentpoc.policy.FixturePolicy;
 import io.agentpoc.registry.FixtureRegistry;
 import org.springframework.jdbc.core.JdbcTemplate;
@@ -26,9 +28,11 @@ public class TaskService {
     private final TransactionTemplate tx;
     private final FixtureRegistry registry;
     private final FixturePolicy policy;
+    private final GraphService graphs;
+    private final ObjectMapper json;
 
-    public TaskService(JdbcTemplate db, TransactionTemplate tx, FixtureRegistry registry, FixturePolicy policy) {
-        this.db = db; this.tx = tx; this.registry = registry; this.policy = policy;
+    public TaskService(JdbcTemplate db, TransactionTemplate tx, FixtureRegistry registry, FixturePolicy policy, GraphService graphs, ObjectMapper json) {
+        this.db = db; this.tx = tx; this.registry = registry; this.policy = policy; this.graphs=graphs; this.json=json;
     }
 
     private record TaskRow(TaskView view, String tenant, String caller, String intentHash, String bindingRef) {}
@@ -54,7 +58,7 @@ public class TaskService {
         if (r == null || r.requestedCapabilityId() == null || !KEY.matcher(r.requestedCapabilityId()).matches()
                 || r.capabilityVersion() == null || !KEY.matcher(r.capabilityVersion()).matches()
                 || r.inputArtifactRef() == null || !INPUT.matcher(r.inputArtifactRef()).matches()
-                || r.submissionKey() == null || !KEY.matcher(r.submissionKey()).matches()) {
+                || r.submissionKey() == null || r.submissionKey().startsWith("internal:") || !KEY.matcher(r.submissionKey()).matches()) {
             throw Failure.bad("Capability, version, synthetic artifact reference and submission key are required");
         }
     }
@@ -110,13 +114,19 @@ public class TaskService {
         db.update("INSERT INTO cp_task_event(control_task_id,task_revision,event_type) VALUES (?,?,?)",taskId,revision,event);
     }
 
-    public Optional<Lease> acquire(Principal worker) {
+    public Optional<Lease> acquire(Principal worker,String profile) {
+        String binding=switch(profile){
+            case "m1" -> FixtureRegistry.BINDING;
+            case "graph-v1" -> GraphService.BINDING;
+            default -> throw Failure.bad("Unknown fixture worker profile");
+        };
+        policy.checkExecution(worker,binding);
         return tx.execute(s -> {
             List<TaskRow> rows = db.query("""
                 SELECT t.* FROM cp_task t JOIN cp_dispatch d USING(control_task_id)
-                WHERE t.tenant_id=? AND t.status='ACCEPTED' AND NOT d.consumed
+                WHERE t.tenant_id=? AND t.binding_ref=? AND t.status='ACCEPTED' AND NOT d.consumed
                 ORDER BY d.created_at,t.control_task_id LIMIT 1 FOR UPDATE OF d SKIP LOCKED
-                """,TASK,worker.tenantId());
+                """,TASK,worker.tenantId(),binding);
             if (rows.isEmpty()) return Optional.empty();
             TaskRow selected = rows.getFirst();
             policy.checkExecution(worker,selected.bindingRef());
@@ -135,7 +145,7 @@ public class TaskService {
             event(taskId,2,"AttemptStarted");
             Instant expiry=db.queryForObject("SELECT expires_at FROM cp_attempt WHERE attempt_id=?",OffsetDateTime.class,attemptId).toInstant();
             return Optional.of(new Lease(attemptId,taskId,worker.principalId(),1,expiry,task.view().capabilityId(),
-                task.view().capabilityVersion(),task.view().inputArtifactRef()));
+                task.view().capabilityVersion(),task.view().inputArtifactRef(),graphs.work(taskId)));
         });
     }
 
@@ -149,7 +159,7 @@ public class TaskService {
             TaskRow task=load(attempt.taskId(),true);
             if (!worker.tenantId().equals(task.tenant()) || !worker.principalId().equals(attempt.workerId())) throw Failure.missing();
             policy.checkExecution(worker,task.bindingRef());
-            String resultHash=hash(completion.result());
+            String resultHash=hash(completion.a2aReceipt()==null ? completion.result() : completion.result()+"\n"+json.writeValueAsString(completion.a2aReceipt()));
             var prior=db.query("SELECT lease_epoch,producer_seq,result_hash,applied_revision FROM cp_runtime_event WHERE attempt_id=? AND event_id=?",
                 (r,n)->new AppliedEvent(r.getLong(1),r.getLong(2),r.getString(3),r.getLong(4)),attemptId,completion.eventId());
             if(!prior.isEmpty()){
@@ -165,8 +175,13 @@ public class TaskService {
                 throw Failure.conflict("Attempt or lease is stale");
             }
             // Real M1 result contract is synthetic, read-only and deterministic; not a business side effect.
-            if(!FixtureRegistry.expectedResult(task.view().inputArtifactRef()).equals(completion.result()))
+            GraphWork graphWork=graphs.work(attempt.taskId());
+            String expected=graphWork==null ? FixtureRegistry.expectedResult(task.view().inputArtifactRef())
+                : GraphService.expected(task.view().capabilityId(),task.view().inputArtifactRef(),graphWork);
+            if(!expected.equals(completion.result()))
                 throw Failure.bad("Result does not satisfy fixture output contract");
+            if(graphWork!=null) graphs.recordRemote(attempt.taskId(),task.tenant(),task.view().capabilityId(),completion.a2aReceipt());
+            else if(completion.a2aReceipt()!=null) throw Failure.bad("Unexpected A2A report");
             String artifactId="result-"+attempt.taskId();
             db.update("INSERT INTO cp_artifact(artifact_id,control_task_id,version,contents) VALUES (?,?,1,?)",
                 artifactId,attempt.taskId(),completion.result());
@@ -177,7 +192,8 @@ public class TaskService {
                 artifactId,attempt.taskId());
             if(updated!=1) throw Failure.conflict("Task revision changed");
             event(attempt.taskId(),3,"TaskCompleted");
-            db.update("INSERT INTO cp_inbox(delivery_id,control_task_id,artifact_id) VALUES (?,?,?)",id(),attempt.taskId(),artifactId);
+            if(!graphs.childCompleted(attempt.taskId(),completion.result()))
+                db.update("INSERT INTO cp_inbox(delivery_id,control_task_id,artifact_id) VALUES (?,?,?)",id(),attempt.taskId(),artifactId);
             return new CompletionReceipt(attempt.taskId(),attemptId,3,false);
         });
     }

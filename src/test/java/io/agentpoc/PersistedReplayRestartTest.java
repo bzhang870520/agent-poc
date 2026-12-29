@@ -1,6 +1,10 @@
 package io.agentpoc;
 
 import com.jayway.jsonpath.JsonPath;
+import io.agentpoc.domain.Contracts.*;
+import io.agentpoc.graph.GraphService;
+import tools.jackson.databind.ObjectMapper;
+import java.util.Map;
 import io.zonky.test.db.postgres.embedded.EmbeddedPostgres;
 import org.junit.jupiter.api.Test;
 import org.springframework.boot.SpringApplication;
@@ -81,6 +85,56 @@ class PersistedReplayRestartTest {
                 assertThat(db.queryForObject("SELECT count(*) FROM cp_artifact",Long.class)).isEqualTo(1);
                 assertThat(db.queryForObject("SELECT count(*) FROM cp_inbox",Long.class)).isEqualTo(1);
                 assertThat(request(restarted,"GET","/v1/tasks/"+taskId,CALLER,null).field("$.status")).isEqualTo("COMPLETED");
+            }
+        }
+    }
+
+    private Lease claim(ConfigurableApplicationContext ctx)throws Exception{
+        Response r=request(ctx,"POST","/v1/worker-leases:acquire?profile=graph-v1",WORKER,null);
+        assertThat(r.code()).isEqualTo(200);
+        return ctx.getBean(ObjectMapper.class).readValue(r.body(),Lease.class);
+    }
+    private Response complete(ConfigurableApplicationContext ctx, Lease l,Completion c)throws Exception{
+        return request(ctx,"POST","/v1/executions/"+l.attemptId()+"/events",WORKER,ctx.getBean(ObjectMapper.class).writeValueAsString(c));
+    }
+    private Completion fixtureResult(Lease l){
+        // Isolate restart persistence from transport: actual A2A wire paths tested separately.
+        A2AReceipt receipt=GraphService.remote(l.capabilityId())?new A2AReceipt(GraphService.peer(l.capabilityId()),
+            "http://127.0.0.1:9999",GraphService.skill(l.capabilityId()),"a".repeat(64),"msg-"+l.attemptId(),
+            "remote-"+l.attemptId(),"fixture-context","TASK"):null;
+        return new Completion("event-"+l.attemptId(),1,1,GraphService.expected(l.capabilityId(),l.inputArtifactRef(),l.graphWork()),receipt);
+    }
+    @Test void graphJoinAndA2aReceiptSurviveControlPlaneRestart()throws Exception{
+        try(var pg=EmbeddedPostgres.builder().start()){
+            String graph,root;
+            Lease one,two;
+            Completion firstReceipt,secondReceipt;
+            try(var first=start(pg)){
+                var submit=request(first,"POST","/v1/task-graphs",CALLER,first.getBean(ObjectMapper.class).writeValueAsString(
+                    Map.of("submissionKey","restart-graph","inputArtifactRef","artifact://sample@v1")));
+                assertThat(submit.code()).isEqualTo(201);
+                graph=submit.field("$.graph.graphId");root=submit.field("$.graph.rootTaskId");
+                var p=claim(first);assertThat(complete(first,p,fixtureResult(p)).code()).isEqualTo(200);
+                one=claim(first);two=claim(first);
+                firstReceipt=fixtureResult(one);secondReceipt=fixtureResult(two);
+                assertThat(complete(first,one,firstReceipt).code()).isEqualTo(200);
+                assertThat(request(first,"POST","/v1/worker-leases:acquire?profile=graph-v1",WORKER,null).code()).isEqualTo(204);
+                assertThat(first.getBean(JdbcTemplate.class).queryForObject("SELECT count(*) FROM cp_a2a_interaction",Long.class)).isEqualTo(1);
+            }
+            try(var restarted=start(pg)){
+                assertThat(request(restarted,"GET","/v1/task-graphs/"+graph,CALLER,null).field("$.status")).isEqualTo("RUNNING");
+                assertThat(complete(restarted,one,firstReceipt).field("$.replayed")).isEqualTo("true");
+                assertThat(complete(restarted,two,secondReceipt).code()).isEqualTo(200);
+                var join=claim(restarted);
+                assertThat(join.capabilityId()).isEqualTo(GraphService.COMBINE);
+                assertThat(join.graphWork().inputs()).hasSize(2);
+                assertThat(request(restarted,"POST","/v1/worker-leases:acquire?profile=graph-v1",WORKER,null).code()).isEqualTo(204);
+                assertThat(complete(restarted,join,fixtureResult(join)).code()).isEqualTo(200);
+                var db=restarted.getBean(JdbcTemplate.class);
+                assertThat(db.queryForObject("SELECT count(*) FROM cp_task",Long.class)).isEqualTo(5);
+                assertThat(db.queryForObject("SELECT count(*) FROM cp_a2a_interaction",Long.class)).isEqualTo(2);
+                assertThat(db.queryForObject("SELECT count(*) FROM cp_inbox",Long.class)).isEqualTo(1);
+                assertThat(request(restarted,"GET","/v1/tasks/"+root,CALLER,null).field("$.status")).isEqualTo("COMPLETED");
             }
         }
     }
