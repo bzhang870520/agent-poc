@@ -127,9 +127,7 @@ public class A2AInboundController {
     }
     @PostMapping(value="/tasks/{taskId}:cancel",produces=MediaType.APPLICATION_JSON_VALUE)
     public Map<String,Object> cancel(HttpServletRequest request,@PathVariable String taskId){
-        Snapshot current=gateway.get(actor(request),taskId);
-        if(current.terminal())throw new Failure(400,"TASK_NOT_CANCELABLE","Task is terminal");
-        throw unsupported("Cancellation is not implemented for the fixture");
+        return gateway.cancel(actor(request),taskId).task(1);
     }
     private SseEmitter stream(Principal caller,Snapshot initial,int historyLength){
         if(!streams.tryAcquire())throw new Failure(503,"RESOURCE_EXHAUSTED","Fixture stream capacity reached");

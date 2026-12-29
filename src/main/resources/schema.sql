@@ -113,7 +113,7 @@ ALTER TABLE cp_task ADD CONSTRAINT cp_task_status_check
   CHECK (status IN ('ACCEPTED','RUNNING','WAITING_APPROVAL','RECONCILING','FAILED','COMPLETED','CANCELED'));
 ALTER TABLE cp_attempt DROP CONSTRAINT IF EXISTS cp_attempt_control_task_id_key;
 ALTER TABLE cp_attempt DROP CONSTRAINT IF EXISTS cp_attempt_status_check;
-ALTER TABLE cp_attempt ADD CONSTRAINT cp_attempt_status_check CHECK (status IN ('RUNNING','SUCCEEDED','EXPIRED','FAILED'));
+ALTER TABLE cp_attempt ADD CONSTRAINT cp_attempt_status_check CHECK (status IN ('RUNNING','SUCCEEDED','EXPIRED','FAILED','CANCELED'));
 CREATE UNIQUE INDEX IF NOT EXISTS cp_attempt_task_epoch ON cp_attempt(control_task_id,lease_epoch);
 CREATE UNIQUE INDEX IF NOT EXISTS cp_attempt_one_running ON cp_attempt(control_task_id) WHERE status='RUNNING';
 
@@ -472,4 +472,17 @@ CREATE TABLE IF NOT EXISTS cp_workspace_delegation (
 CREATE TABLE IF NOT EXISTS cp_workspace_task_delegation (
     control_task_id text PRIMARY KEY REFERENCES cp_task(control_task_id),
     delegation_id text NOT NULL REFERENCES cp_workspace_delegation(delegation_id)
+);
+
+-- M15: immutable owner-requested terminal disposition receipt. This is not an external undo receipt.
+CREATE TABLE IF NOT EXISTS cp_task_termination (
+    control_task_id text PRIMARY KEY REFERENCES cp_task(control_task_id),
+    operation_key text NOT NULL,
+    expected_revision bigint NOT NULL CHECK(expected_revision>0),
+    terminal_revision bigint NOT NULL CHECK(terminal_revision=expected_revision+1),
+    terminal_status text NOT NULL CHECK(terminal_status IN ('CANCELED','FAILED')),
+    reason text NOT NULL CHECK(reason IN ('REQUESTED','WORKSPACE_AUTHORITY_LOST','LEASE_EXPIRED')),
+    fenced_attempts integer NOT NULL CHECK(fenced_attempts>=0),
+    canceled_children integer NOT NULL CHECK(canceled_children>=0),
+    recorded_at timestamptz NOT NULL DEFAULT clock_timestamp()
 );

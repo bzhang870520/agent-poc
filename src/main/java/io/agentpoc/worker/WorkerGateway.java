@@ -240,6 +240,20 @@ public class WorkerGateway {
             return status(work(attempt,false));
         });
     }
+    /** Read-only control signal. A matching live registration may observe a closed attempt without renewing it. */
+    public LeaseStatus executionStatus(Principal worker,String registration,String attempt,long epoch){
+        if(epoch<1)throw Failure.bad("Lease epoch required");
+        return tx.execute(s->{
+            Reg r=current(worker,registration);Work w=work(attempt,true);owner(worker,r,w,epoch);
+            LeaseStatus view=status(w);
+            if("RUNNING".equals(view.state())){
+                Delegation d=workspaceDelegations.forTask(w.task());
+                if(d!=null&&!"ACTIVE".equals(d.state()))
+                    return new LeaseStatus(w.attempt(),w.epoch(),w.heartbeatSeq(),w.expires(),"AUTHORITY_LOST");
+            }
+            return view;
+        });
+    }
     public LeaseStatus release(Principal worker,String registration,String attempt,Release r){
         if(r==null||r.leaseEpoch()<1)throw Failure.bad("Lease epoch required");
         return tx.execute(s->{

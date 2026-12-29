@@ -38,6 +38,11 @@ public class WorkerGatewayController {
                                       @PathVariable String attemptId,@RequestBody LeaseHeartbeat request){
         return gateway.heartbeatLease(worker(auth),registrationId,attemptId,request);
     }
+    @GetMapping("/registrations/{registrationId}/leases/{attemptId}/status")
+    public LeaseStatus executionStatus(@RequestHeader(value="Authorization",required=false) String auth,@PathVariable String registrationId,
+                                       @PathVariable String attemptId,@RequestParam long leaseEpoch){
+        return gateway.executionStatus(worker(auth),registrationId,attemptId,leaseEpoch);
+    }
     @PostMapping("/registrations/{registrationId}/leases/{attemptId}:release")
     public LeaseStatus release(@RequestHeader(value="Authorization",required=false) String auth,@PathVariable String registrationId,
                                @PathVariable String attemptId,@RequestBody Release request){

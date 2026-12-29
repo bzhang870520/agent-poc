@@ -167,6 +167,10 @@ class GovernanceIntegrationTest {
         Resp unknown=apply(l,W1,true);
         assertThat(unknown.code()).withFailMessage(unknown.body()).isEqualTo(202);
         assertThat(unknown.field("$.taskStatus")).isEqualTo("RECONCILING");
+        long taskRevision=db.queryForObject("SELECT revision FROM cp_task WHERE control_task_id=?",Long.class,a.task());
+        assertThat(post("/v1/tasks/"+a.task()+":cancel",B,Map.of("operationKey","not-an-undo","expectedRevision",taskRevision)).code()).isEqualTo(409);
+        assertThat(db.queryForObject("SELECT status FROM cp_task WHERE control_task_id=?",String.class,a.task())).isEqualTo("RECONCILING");
+        assertThat(count("cp_task_termination")).isZero();
         assertThat(version()).isEqualTo(2);assertThat(count("fixture_target_receipt")).isEqualTo(1);
         assertThat(count("cp_inbox")).isZero();assertThat(apply(l,W1,false).code()).isEqualTo(409);
         assertThat(post("/v1/governed-tasks/"+a.task()+":rebind",B,null).code()).isEqualTo(409);

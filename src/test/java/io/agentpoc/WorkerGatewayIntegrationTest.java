@@ -13,6 +13,8 @@ import java.util.concurrent.atomic.AtomicInteger;
 import io.agentpoc.worker.WorkerGateway.*;
 import io.agentpoc.worker.WorkspaceContract.*;
 import io.agentpoc.worker.WorkspaceDelegationContract.*;
+import io.agentpoc.task.TaskLifecycleService.*;
+import java.util.concurrent.atomic.AtomicReference;
 import java.nio.file.Files;
 import io.zonky.test.db.postgres.embedded.EmbeddedPostgres;
 import org.junit.jupiter.api.*;
@@ -332,6 +334,11 @@ class WorkerGatewayIntegrationTest {
             expireReg(remote);var next=register(W4,"after-unknown",REMOTE);
             assertThat(post(path(next)+"/leases:reclaim",W4,new Reclaim("unsafe",attempt.lease().attemptId(),1)).status()).isEqualTo(409);
             assertThat(count("cp_attempt")).isEqualTo(2);assertThat(count("cp_a2a_interaction")).isZero();
+            String root=db.queryForObject("SELECT root_task_id FROM cp_graph",String.class);
+            assertThat(post("/v1/tasks/"+root+":cancel",CALLER,new Cancel("must-reconcile",revision(root))).status()).isEqualTo(409);
+            assertThat(post("/tasks/"+aid+":cancel",CALLER,null).status()).isEqualTo(400);
+            assertThat(db.queryForObject("SELECT state FROM cp_a2a_dispatch",String.class)).isEqualTo("UNKNOWN");
+            assertThat(count("cp_task_termination")).isZero();
             assertThat(count("cp_inbox")).isZero();assertThat(peer.sends).hasValue(1);
             assertThat(call("GET","/tasks/"+aid,CALLER,null).field("$.status.state")).isEqualTo("TASK_STATE_WORKING");
         }
@@ -611,5 +618,143 @@ class WorkerGatewayIntegrationTest {
         assertThat(call("GET",delegationRoute(owned,d)+"/files?path="+WorkspaceContract.SEED,OTHER,null).status()).isEqualTo(403);
         assertThat(count("cp_artifact")).isEqualTo(1);assertThat(count("cp_inbox")).isEqualTo(1);
         System.out.println("M14 revoke/promotion race: promotion status="+promoted.status()+", revoke committed; no post-revoke publication.");
+    }
+
+    private Receipt cancelTask(String task,String who,String key,long rev)throws Exception{
+        return read(post("/v1/tasks/"+task+":cancel",who,new Cancel(key,rev)),Receipt.class);
+    }
+    private long revision(String task){return db.queryForObject("SELECT revision FROM cp_task WHERE control_task_id=?",Long.class,task);}
+    private String executionStatusPath(Registration r,ManagedLease l){return attemptPath(r,l)+"/status?leaseEpoch="+l.lease().leaseEpoch();}
+    @Test @Timeout(30) void cancelQueuedAndRunningFencesStageAndActuallyStopsChildProcess()throws Exception{
+        String queued=task(CALLER,"cancel-queued");
+        assertThat(post("/v1/tasks/"+queued+":cancel",OTHER,new Cancel("wrong",1)).status()).isEqualTo(404);
+        var canceled=cancelTask(queued,CALLER,"queued",1);assertThat(canceled.status()).isEqualTo("CANCELED");
+        assertThat(canceled.fencedAttempts()).isZero();assertThat(cancelTask(queued,CALLER,"queued",1).replayed()).isTrue();
+        assertThat(post("/v1/tasks/"+queued+":cancel",CALLER,new Cancel("other",2)).status()).isEqualTo(409);
+        var b=register(W2,"cancel-worker",PROCESS);
+        assertThat(post(path(b)+"/leases:acquire",W2,new Claim("nothing")).status()).isEqualTo(204);
+        String running=task(CALLER,"cancel-running");var lease=acquire(b,W2,"cancel-running");
+        var g=grant(lease,OUTPUT);StageRequest stage;
+        try(var layer=new WorkspaceFileLayer(lease)){stage=layer.stage(g,bytes("private canceled stage"));read(post(workspace(b,lease)+"/stage",W2,stage),Stage.class);}
+        var child=new AtomicReference<ProcessHandle>();var launch=new CountDownLatch(1);
+        try(var pool=Executors.newSingleThreadExecutor()){
+            var work=pool.submit(()->new JavaSubprocessRuntime().runMonitoredFixture(lease.lease().inputArtifactRef(),()->{
+                try{return call("GET",executionStatusPath(b,lease),W2,null).field("$.state").equals("RUNNING");}
+                catch(Exception e){return false;}
+            },h->{child.set(h);launch.countDown();}));
+            assertThat(launch.await(5,TimeUnit.SECONDS)).isTrue();assertThat(child.get().isAlive()).isTrue();
+            assertThat(post("/v1/tasks/"+running+":cancel",CALLER,new Cancel("stale",1)).status()).isEqualTo(409);
+            var stopped=cancelTask(running,CALLER,"stop",2);
+            assertThat(stopped.fencedAttempts()).isEqualTo(1);assertThat(stopped.status()).isEqualTo("CANCELED");
+            try{work.get(5,TimeUnit.SECONDS);Assertions.fail("Fenced process returned a usable result");}
+            catch(ExecutionException e){assertThat(e.getCause()).isInstanceOf(IOException.class);}
+            assertThat(child.get().isAlive()).isFalse();
+            var state=read(call("GET",executionStatusPath(b,lease),W2,null),LeaseStatus.class);
+            assertThat(state.state()).isEqualTo("CANCELED");assertThat(state.heartbeatSequence()).isZero();
+            assertThat(cancelTask(running,CALLER,"stop",2).replayed()).isTrue();
+        }
+        assertThat(post(workspace(b,lease)+"/promote",W2,promotion(g,stage)).status()).isEqualTo(409);
+        assertThat(post(attemptPath(b,lease)+"/events",W2,new JavaSubprocessRuntime().execute(lease)).status()).isEqualTo(409);
+        assertThat(post(attemptPath(b,lease)+":heartbeat",W2,new LeaseHeartbeat(1,1)).status()).isEqualTo(409);
+        assertThat(count("cp_artifact")).isZero();assertThat(count("cp_inbox")).isZero();assertThat(count("cp_workspace_stage")).isEqualTo(1);
+        assertThat(call("GET",ownerFile(lease,OUTPUT),CALLER,null).status()).isEqualTo(404);
+        task(CALLER,"after-cancel");assertThat(acquire(b,W2,"next").lease().controlTaskId()).isNotEqualTo(running);
+        assertThat(count("cp_task_termination")).isEqualTo(2);
+        System.out.println("M15 cancellation: real fixture child stopped (ProcessHandle no longer alive), staged output fenced, capacity immediately reusable.");
+    }
+    @Test @Timeout(30) void completionAndCancellationRaceProducesOneTerminalTransition()throws Exception{
+        String task=task(CALLER,"race-cancel");var a=register(W1,"race-cancel",DIRECT);var l=acquire(a,W1,"race");
+        var done=new InProcessToolRuntime().execute(l);Response complete,cancel;
+        try(var pool=Executors.newFixedThreadPool(2)){
+            var gate=new CountDownLatch(1);
+            var f1=pool.submit(()->{gate.await();return post(attemptPath(a,l)+"/events",W1,done);});
+            var f2=pool.submit(()->{gate.await();return post("/v1/tasks/"+task+":cancel",CALLER,new Cancel("compete",2));});
+            gate.countDown();complete=f1.get(20,TimeUnit.SECONDS);cancel=f2.get(20,TimeUnit.SECONDS);
+        }
+        assertThat(List.of(complete.status(),cancel.status())).containsExactlyInAnyOrder(200,409);
+        assertThat(count("cp_artifact")).isEqualTo(complete.status()==200?1:0);
+        assertThat(count("cp_inbox")).isEqualTo(complete.status()==200?1:0);
+        assertThat(count("cp_task_termination")).isEqualTo(cancel.status()==200?1:0);
+        assertThat(db.queryForObject("SELECT count(*) FROM cp_task_event WHERE event_type IN ('TaskCompleted','TaskCanceled')",Long.class)).isEqualTo(1);
+    }
+    @Test void ownerDisposesRevokedQueuedAndRunningOrExpiredLease()throws Exception{
+        task(CALLER,"owner-disposal");var a=register(W1,"owner",DIRECT);var b=register(W2,"delegate",PROCESS);
+        var owner=acquire(a,W1,"owner");complete(a,W1,owner,new InProcessToolRuntime().execute(owner));
+        var d=delegate(owner,"dispose",1,WorkspaceContract.SEED,DELEGATED_OUTPUT);
+        var running=admitDelegate(owner,d,"running-dispose");var l=acquire(b,W2,"running");
+        var queued=admitDelegate(owner,d,"queued-dispose");
+        String runningId=running.admission().task().controlTaskId(),queuedId=queued.admission().task().controlTaskId();
+        assertThat(post("/v1/tasks/"+runningId+":dispose",OTHER,new Dispose("premature",2,"WORKSPACE_AUTHORITY_LOST")).status()).isEqualTo(409);
+        read(post(delegationRoute(owner,d)+":revoke",CALLER,null),Delegation.class);
+        assertThat(read(call("GET",executionStatusPath(b,l),W2,null),LeaseStatus.class).state()).isEqualTo("AUTHORITY_LOST");
+        assertThat(post("/v1/tasks/"+runningId+":dispose",CALLER,new Dispose("wrong",2,"WORKSPACE_AUTHORITY_LOST")).status()).isEqualTo(404);
+        var stopped=read(post("/v1/tasks/"+runningId+":dispose",OTHER,new Dispose("dispose-running",2,"WORKSPACE_AUTHORITY_LOST")),Receipt.class);
+        assertThat(stopped.status()).isEqualTo("FAILED");assertThat(stopped.fencedAttempts()).isEqualTo(1);
+        var pending=read(post("/v1/tasks/"+queuedId+":dispose",OTHER,new Dispose("dispose-queued",1,"WORKSPACE_AUTHORITY_LOST")),Receipt.class);
+        assertThat(pending.status()).isEqualTo("FAILED");assertThat(pending.fencedAttempts()).isZero();
+        assertThat(read(call("GET",executionStatusPath(b,l),W2,null),LeaseStatus.class).state()).isEqualTo("FAILED");
+        assertThat(post(attemptPath(b,l)+"/events",W2,new JavaSubprocessRuntime().execute(l)).status()).isEqualTo(409);
+        assertThat(post(path(a)+"/leases:reclaim",W1,new Reclaim("failed",l.lease().attemptId(),1)).status()).isEqualTo(409);
+        String expired=task(OTHER,"unrecovered");var e=acquire(b,W2,"lease-expiry");
+        assertThat(post("/v1/tasks/"+expired+":dispose",OTHER,new Dispose("early",2,"LEASE_EXPIRED")).status()).isEqualTo(409);
+        expireLease(e);
+        var failure=read(post("/v1/tasks/"+expired+":dispose",OTHER,new Dispose("expire",2,"LEASE_EXPIRED")),Receipt.class);
+        assertThat(failure.status()).isEqualTo("FAILED");assertThat(failure.fencedAttempts()).isEqualTo(1);
+        assertThat(read(post("/v1/tasks/"+expired+":dispose",OTHER,new Dispose("expire",2,"LEASE_EXPIRED")),Receipt.class).replayed()).isTrue();
+        assertThat(post(path(b)+"/leases:acquire",W2,new Claim("empty")).status()).isEqualTo(204);
+        assertThat(count("cp_artifact")).isEqualTo(1);assertThat(count("cp_inbox")).isEqualTo(1);
+    }
+    @Test @Timeout(30) void a2aCancelTerminatesExistingSseWithoutArtifact()throws Exception{
+        Map<String,Object> body=Map.of("message",Map.of("messageId","cancel-stream","role","ROLE_USER",
+            "parts",List.of(Map.of("text","artifact://sample@v1"))),"configuration",Map.of("returnImmediately",true));
+        var admitted=post("/message:send",CALLER,body);assertThat(admitted.status()).isEqualTo(200);String aid=admitted.field("$.task.id");
+        var a=register(W1,"a2a-cancel",DIRECT);var l=acquire(a,W1,"a2a-running");
+        var stream=http.send(req("POST","/tasks/"+aid+":subscribe",CALLER,null,"text/event-stream"),HttpResponse.BodyHandlers.ofInputStream());
+        assertThat(stream.statusCode()).isEqualTo(200);
+        try(var reader=new BufferedReader(new InputStreamReader(stream.body()))){
+            assertThat(next(reader).path("task").path("status").path("state").asText()).isEqualTo("TASK_STATE_WORKING");
+            var cancel=post("/tasks/"+aid+":cancel",CALLER,null);assertThat(cancel.status()).isEqualTo(200);
+            assertThat(cancel.field("$.status.state")).isEqualTo("TASK_STATE_CANCELED");
+            var terminal=next(reader);assertThat(terminal.path("statusUpdate").path("status").path("state").asText()).isEqualTo("TASK_STATE_CANCELED");
+            assertThat(terminal.has("artifactUpdate")).isFalse();assertThat(next(reader)).isNull();
+        }
+        assertThat(call("GET","/tasks/"+aid,CALLER,null).field("$.status.state")).isEqualTo("TASK_STATE_CANCELED");
+        assertThat(post("/message:send",CALLER,body).field("$.task.id")).isEqualTo(aid);
+        assertThat(post("/message:send",CALLER,body).field("$.task.status.state")).isEqualTo("TASK_STATE_CANCELED");
+        assertThat(post("/tasks/"+aid+":cancel",CALLER,null).status()).isEqualTo(400);
+        assertThat(http.send(req("POST","/tasks/"+aid+":subscribe",CALLER,null,"text/event-stream"),HttpResponse.BodyHandlers.ofString()).statusCode()).isEqualTo(400);
+        assertThat(post(attemptPath(a,l)+"/events",W1,new InProcessToolRuntime().execute(l)).status()).isEqualTo(409);
+        assertThat(count("cp_artifact")).isZero();assertThat(count("cp_inbox")).isZero();
+    }
+    @Test void graphCancelBeforeExternalDispatchPreservesCompletedNodesAndPreventsRelease()throws Exception{
+        var admitted=post("/v1/task-graphs",CALLER,Map.of("submissionKey","cancel-graph","inputArtifactRef","artifact://sample@v1"));
+        assertThat(admitted.status()).isEqualTo(201);String root=admitted.field("$.graph.rootTaskId"),graph=admitted.field("$.graph.graphId");
+        var local=register(W1,"local-graph-cancel",DIRECT);var remote=register(W4,"remote-graph-cancel",REMOTE);
+        var prep=acquireProfile(local,W1,"prepare",LOCAL_GRAPH);complete(local,W1,prep,new InProcessToolRuntime().execute(prep));
+        var result=cancelTask(root,CALLER,"graph-cancel",revision(root));
+        assertThat(result.canceledChildren()).isEqualTo(2);assertThat(result.fencedAttempts()).isZero();assertThat(result.status()).isEqualTo("CANCELED");
+        assertThat(call("GET","/v1/task-graphs/"+graph,CALLER,null).field("$.status")).isEqualTo("CANCELED");
+        assertThat(call("GET","/v1/task-graphs/"+graph,CALLER,null).field("$.nodes[?(@.nodeId == 'combine')].status")).contains("CANCELED");
+        assertThat(post(path(remote)+"/leases:acquire",W4,new Claim("no-remote",REMOTE_GRAPH)).status()).isEqualTo(204);
+        assertThat(count("cp_a2a_dispatch")).isZero();assertThat(count("cp_artifact")).isEqualTo(1);assertThat(count("cp_inbox")).isZero();
+        assertThat(db.queryForObject("SELECT count(*) FROM cp_task WHERE status='CANCELED'",Long.class)).isEqualTo(3);
+    }
+
+    @Test void runningGraphChildIsFencedAndBusyChildTransitionConflictsWithoutDeadlock()throws Exception{
+        var admitted=post("/v1/task-graphs",CALLER,Map.of("submissionKey","running-graph-cancel","inputArtifactRef","artifact://sample@v1"));
+        String root=admitted.field("$.graph.rootTaskId");var a=register(W1,"running-graph",DIRECT);
+        var l=acquireProfile(a,W1,"prepare-running",LOCAL_GRAPH);
+        try(var conn=db.getDataSource().getConnection()){
+            conn.setAutoCommit(false);
+            try(var statement=conn.prepareStatement("SELECT attempt_id FROM cp_attempt WHERE attempt_id=? FOR UPDATE")){
+                statement.setString(1,l.lease().attemptId());statement.executeQuery();
+                assertThat(post("/v1/tasks/"+root+":cancel",CALLER,new Cancel("busy",revision(root))).status()).isEqualTo(409);
+            }finally{conn.rollback();}
+        }
+        assertThat(count("cp_task_termination")).isZero();
+        var result=cancelTask(root,CALLER,"busy",revision(root));
+        assertThat(result.fencedAttempts()).isEqualTo(1);assertThat(result.canceledChildren()).isEqualTo(1);
+        assertThat(post(attemptPath(a,l)+"/events",W1,new InProcessToolRuntime().execute(l)).status()).isEqualTo(409);
+        assertThat(count("cp_artifact")).isZero();assertThat(count("cp_inbox")).isZero();
     }
 }
