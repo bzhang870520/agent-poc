@@ -52,3 +52,9 @@
 脚本默认推荐 `gpt-6-luna`、low（可选择项目实际可用且支持 Structured Outputs 的 model；可选省略 reasoning）。按 [官方模型定价](https://developers.openai.com/api/docs/pricing)，Luna 短上下文标准输入 $0.10/百万 token、输出 $0.50/百万 token；以实际返回 usage 和定价结算，非固定费用。凭证仅在本机无回显 prompt 输入，使用显式 process env，退出 unset，不写 GitHub、命令行参数或配置文件。另需用户自己的付费 API project 权限；ChatGPT 订阅不等同 API 额度。
 
 仅运行 `LivePlannerComparisonIT`，5 个固定 synthetic case × 3 个 planner（只有 OPENAI_DIRECT 需要调用模型），每个 case 记录 outcome / 合法性 / cost / steps / adapter elapsed / model_calls / input/output_tokens / API-reported model / requested/reported reasoning effort。相同 compiler 校验 FOUND 路径；此比较是直接 LLM 规划而不是 ReAct agent loop；没有执行外部业务动作。对真实多轮模型、动态图、外部 PEP、A2A conformance 仍不宣称完成。
+
+## 2026-12-29 14:12 authentication diagnostic follow-up
+
+First explicitly enabled live comparison: the two model-free planners produced valid results on all five fixtures, matching reference costs 6/3/9 on all three executable paths. All five OpenAI attempts returned HTTP 401; no model output, model ID or token usage was returned. The integration test assertion failed, not Java compilation. The exact authentication cause was not recorded by the initial runner. No billing conclusion follows from the absence of usage.
+
+The follow-up adds local key-shape validation and whitespace normalization, allowlisted upstream error categories (never raw response messages), and stops remaining hosted calls after the first upstream rejection. The summary separately counts executable reference-cost matches out of three. Non-paid regression: `mvn -B -o -Pembabel test`, **34 tests passed, 0 failures/errors/skips**, 14:12 CST. A fresh live attempt still requires explicit private credential input.

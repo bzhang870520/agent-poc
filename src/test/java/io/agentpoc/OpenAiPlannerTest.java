@@ -60,4 +60,15 @@ class OpenAiPlannerTest {
         assertThat(assertThrows(Failure.class,()->p.run(diamond.goal(),diamond.snapshot().context(),diamond.candidates())).status()).isEqualTo(429);
         assertThat(actual).hasValue(OpenAiPlanner.MAX_CALLS);
     }
+
+    @Test void failureCategoriesAreAllowlistedAndAuthRejectionStopsRemainingLiveCases(){
+        assertThat(OpenAiPlanner.classifyApiFailure(json.writeValueAsString(Map.of("error",Map.of("code","invalid_api_key","message","fake secret should not be echoed"))),json)).isEqualTo("INVALID_KEY");
+        assertThat(OpenAiPlanner.classifyApiFailure(json.writeValueAsString(Map.of("error",Map.of("message","Missing scopes: api.responses.write"))),json)).isEqualTo("MISSING_PERMISSION");
+        assertThat(OpenAiPlanner.classifyApiFailure(json.writeValueAsString(Map.of("error",Map.of("code","arbitrary untrusted text"))),json)).isEqualTo("UNCLASSIFIED");
+        assertThat(OpenAiPlanner.stopAfterUpstreamFailure("MODEL_API_HTTP_401_INVALID_KEY")).isTrue();
+        assertThat(OpenAiPlanner.stopAfterUpstreamFailure("MODEL_API_HTTP_429_QUOTA_OR_CREDIT")).isTrue();
+        assertThat(OpenAiPlanner.stopAfterUpstreamFailure("INVALID_PLAN_PROPOSAL")).isFalse();
+        assertThat(OpenAiPlanner.validKeyShape("not a key")).isFalse();
+        assertThat(OpenAiPlanner.validKeyShape(" sk-"+"a".repeat(24)+" ")).isTrue();
+    }
 }

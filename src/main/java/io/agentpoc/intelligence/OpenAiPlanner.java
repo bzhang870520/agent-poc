@@ -30,7 +30,7 @@ public class OpenAiPlanner implements PlannerPort {
     public OpenAiPlanner(ObjectMapper json,@Value("${poc.openai.enabled:false}") boolean enabled,
                         @Value("${poc.openai.model:}") String model,@Value("${poc.openai.api-key:}") String key,
                         @Value("${poc.openai.reasoning-effort:}") String reasoningEffort){
-        this(json,model,enabled&&!key.isBlank()&&!model.isBlank()?liveTransport(key):null,reasoningEffort);
+        this(json,model,enabled&&!key.isBlank()&&!model.isBlank()?liveTransport(key,json):null,reasoningEffort);
     }
     // Explicit injection for loopback test transport; production transport cannot be configured to a different host.
     public OpenAiPlanner(ObjectMapper json,String model,Transport transport){this(json,model,transport,"");}
@@ -45,16 +45,19 @@ public class OpenAiPlanner implements PlannerPort {
         return new OpenAiPlanner(mapper,enabled,model,key,Objects.toString(System.getenv("POC_OPENAI_REASONING_EFFORT"),""));
     }
     private static final class ApiStatusException extends IOException{
-        private final int status;ApiStatusException(int status){super("Model API rejected request");this.status=status;}
+        private final int status;private final String reason;ApiStatusException(int status,String reason){super("Model API rejected request");this.status=status;this.reason=reason;}
     }
-    private static Transport liveTransport(String key){
+    private static Transport liveTransport(String key,ObjectMapper json){
+        final String credential=key.strip();
+        if(!validKeyShape(credential))throw new Failure(400,"MODEL_KEY_FORMAT_INVALID","Entered credential does not have API key format; copy the full secret again");
+
         final HttpClient client=HttpClient.newBuilder().connectTimeout(Duration.ofSeconds(10)).followRedirects(HttpClient.Redirect.NEVER).build();
         return body->{
             HttpRequest request=HttpRequest.newBuilder(ENDPOINT).timeout(Duration.ofSeconds(75))
-                .header("Authorization","Bearer "+key).header("Content-Type","application/json")
+                .header("Authorization","Bearer "+credential).header("Content-Type","application/json")
                 .POST(HttpRequest.BodyPublishers.ofString(body)).build();
             var response=client.send(request,HttpResponse.BodyHandlers.ofString());
-            if(response.statusCode()!=200)throw new ApiStatusException(response.statusCode());
+            if(response.statusCode()!=200)throw new ApiStatusException(response.statusCode(),classifyApiFailure(response.body(),json));
             return response.body();
         };
     }
@@ -123,8 +126,35 @@ public class OpenAiPlanner implements PlannerPort {
             // Control-plane compiler separately verifies the actual ordered steps, preconditions and artifacts.
             return new PlannerRun(p,metrics);
         }catch(Failure e){throw e;}catch(InterruptedException e){Thread.currentThread().interrupt();throw new Failure(502,"MODEL_CALL_INTERRUPTED","Model call interrupted");}
-        catch(ApiStatusException e){throw new Failure(502,"MODEL_API_HTTP_"+e.status,"Model API returned HTTP "+e.status);}
+        catch(ApiStatusException e){throw new Failure(502,"MODEL_API_HTTP_"+e.status+"_"+e.reason,"Model API returned HTTP "+e.status);}
         catch(IOException | RuntimeException e){throw new Failure(502,"MODEL_RESPONSE_REJECTED","Model call or structured response rejected");}
+    }
+    /** Local shape check only, never reads, prints or fingerprints a credential. */
+    public static boolean validKeyShape(String key){return key!=null&&key.strip().matches("sk-[A-Za-z0-9_-]{20,}");}
+    /** Allowlisted categories only. Never logs or returns raw provider error text, code or headers. */
+    public static String classifyApiFailure(String body,ObjectMapper json){
+        if(body==null||body.length()>65536)return "UNCLASSIFIED";
+        try{
+            JsonNode e=json.readTree(body).path("error");
+            String code=e.path("code").asText("");String type=e.path("type").asText("");
+            String msg=e.path("message").asText("").toLowerCase(Locale.ROOT);
+            if(Set.of("invalid_api_key","incorrect_api_key","invalid_authentication").contains(code)
+                ||msg.contains("incorrect api key")||msg.contains("invalid api key"))return "INVALID_KEY";
+            if(Set.of("insufficient_permissions","missing_scope","permission_denied").contains(code)
+                ||msg.contains("missing scopes")||msg.contains("insufficient permissions")||msg.contains("does not have the required permissions"))return "MISSING_PERMISSION";
+            if(Set.of("ip_not_authorized","ip_not_allowed").contains(code)||msg.contains("ip allowlist")||msg.contains("ip not authorized"))return "IP_RESTRICTED";
+            if(Set.of("invalid_organization","organization_mismatch","organization_not_found","invalid_project").contains(code)
+                ||msg.contains("must be a member of an organization"))return "ORG_OR_PROJECT";
+            if(Set.of("api_key_spend_limit_exceeded","insufficient_quota","credit_balance_exhausted","organization_usage_limit_exceeded").contains(code)
+                ||"insufficient_quota".equals(type))return "QUOTA_OR_CREDIT";
+            if(Set.of("model_not_found","model_access_denied").contains(code))return "MODEL_ACCESS";
+            if("rate_limit_exceeded".equals(code))return "RATE_LIMIT";
+            return "UNCLASSIFIED";
+        }catch(RuntimeException e){return "UNCLASSIFIED";}
+    }
+    public static boolean stopAfterUpstreamFailure(String code){
+        return code!=null&&(code.startsWith("MODEL_API_HTTP_")||code.equals("MODEL_KEY_FORMAT_INVALID")
+            ||code.equals("MODEL_NOT_CONFIGURED")||code.equals("MODEL_CALL_LIMIT")||code.equals("MODEL_CALL_INTERRUPTED"));
     }
     private static Integer token(JsonNode n){return n.isIntegralNumber()&&n.canConvertToInt()&&n.asInt()>=0?n.asInt():null;}
     private static Failure rejected(){return new Failure(502,"MODEL_RESPONSE_REJECTED","Model structured proposal rejected");}
