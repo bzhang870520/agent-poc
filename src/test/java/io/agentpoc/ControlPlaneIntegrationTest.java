@@ -522,4 +522,162 @@ class ControlPlaneIntegrationTest {
         assertThat(request("GET","/v1/tasks/"+a.field("$.graph.rootTaskId"),CALLER,null).field("$.status")).isEqualTo("COMPLETED");
         assertThat(count("cp_inbox")).isEqualTo(1);
     }
+
+    private Resp replan(String graph,long revision,String actor)throws Exception{
+        return request("POST","/v1/task-graphs/"+graph+":propose-replan",actor,json.writeValueAsString(Map.of("expectedGraphRevision",revision)));
+    }
+    private Resp patch(String graph,String plan,long revision,String key,String actor)throws Exception{
+        return request("POST","/v1/task-graphs/"+graph+":apply-replan",actor,json.writeValueAsString(
+            Map.of("planId",plan,"expectedGraphRevision",revision,"patchKey",key)));
+    }
+    private Resp plannedGraph(String goal,String key)throws Exception{
+        var p=propose(goal,"artifact://sample@v1",List.of(),CALLER);
+        assertThat(p.status()).isEqualTo(201);var a=admitPlan(p.field("$.planId"),key,CALLER);
+        assertThat(a.status()).isEqualTo(201);return a;
+    }
+    @Test void replanKeepsRootCompletedFactsAndRetiresOnlyUndispatchedCandidates()throws Exception{
+        var initial=plannedGraph("goal.combined","patch-root");
+        String graph=initial.field("$.graph.graphId"),root=initial.field("$.graph.rootTaskId");
+        var prep=claim();assertThat(prep.capabilityId()).isEqualTo(GraphService.PREPARE);
+        Completion pre=local(prep);assertThat(finish(prep,pre).status()).isEqualTo(200);
+        String preparedArtifact=request("GET","/v1/tasks/"+prep.controlTaskId(),CALLER,null).field("$.artifactId");
+        String oldAnalyze=db.queryForObject("SELECT control_task_id FROM cp_graph_node WHERE graph_id=? AND node_id='analyze'",String.class,graph);
+        db.update("UPDATE cp_planning_catalog SET enabled=false,revision=revision+1 WHERE action_id='analyze'");
+        var validation=claim();assertThat(validation.capabilityId()).isEqualTo(GraphService.VALIDATE);
+        try(var b=new Peer(false)){assertThat(finish(validation,new A2AWorkerClient(json).execute(validation,b.registration())).status()).isEqualTo(200);}
+        String validationArtifact=request("GET","/v1/tasks/"+validation.controlTaskId(),CALLER,null).field("$.artifactId");
+        long before=count("cp_task");
+        assertThat(replan(graph,1,OTHER).status()).isEqualTo(404);
+        var p=replan(graph,1,CALLER);assertThat(p.status()).withFailMessage(p.body()).isEqualTo(201);
+        String plan=p.field("$.plan.planId");
+        assertThat(p.field("$.plan.snapshot.facts.prepared")).isEqualTo("TRUE");
+        assertThat(p.field("$.plan.snapshot.facts.validation")).isEqualTo("TRUE");
+        assertThat(p.field("$.plan.proposal.totalCost")).isEqualTo("9");
+        assertThat(json.readTree(p.body()).path("plan").path("proposal").path("proposedSteps").size()).isEqualTo(2);
+        assertThat(count("cp_task")).isEqualTo(before);assertThat(admitPlan(plan,"new-root-forbidden",CALLER).status()).isEqualTo(409);
+        assertThat(patch(graph,plan,1,"patch-1",OTHER).status()).isEqualTo(404);
+        var revised=patch(graph,plan,1,"patch-1",CALLER);
+        assertThat(revised.status()).withFailMessage(revised.body()).isEqualTo(201);
+        assertThat(revised.field("$.graph.rootTaskId")).isEqualTo(root);
+        assertThat(revised.field("$.graph.graphId")).isEqualTo(graph);
+        assertThat(revised.field("$.graph.graphRevision")).isEqualTo("2");
+        assertThat(revised.field("$.graph.planId")).isEqualTo(plan);
+        assertThat(json.readTree(revised.body()).path("graph").path("history").size()).isEqualTo(2);
+        assertThat(json.readTree(revised.body()).path("graph").path("retiredNodes").size()).isEqualTo(2); // old analyze and combine
+        assertThat(request("GET","/v1/tasks/"+oldAnalyze,CALLER,null).field("$.status")).isEqualTo("CANCELED");
+        assertThat(db.queryForObject("SELECT count(*) FROM cp_attempt WHERE control_task_id=?",Long.class,oldAnalyze)).isZero();
+        assertThat(count("cp_graph")).isEqualTo(1);assertThat(count("cp_attempt")).isEqualTo(2);
+        assertThat(patch(graph,plan,1,"patch-1",CALLER).field("$.replayed")).isEqualTo("true");
+        assertThat(patch(graph,plan,1,"other-key",CALLER).status()).isEqualTo(409);
+        assertThat(replan(graph,1,CALLER).status()).isEqualTo(409);
+        assertThat(finish(prep,pre).field("$.replayed")).isEqualTo("true");
+        Lease localAnalyze=claim();assertThat(localAnalyze.capabilityId()).isEqualTo(GraphService.ANALYZE_LOCAL);
+        assertThat(localAnalyze.graphWork().nodeId()).isEqualTo("r2-analyze-local");
+        assertThat(localAnalyze.graphWork().inputs().getFirst().artifactId()).isEqualTo(preparedArtifact);
+        assertThat(request("POST","/v1/worker-leases:acquire?profile=graph-v1",WORKER,null).status()).isEqualTo(204);
+        assertThat(finish(localAnalyze,local(localAnalyze)).status()).isEqualTo(200);
+        Lease combine=claim();assertThat(combine.graphWork().nodeId()).isEqualTo("r2-combine");
+        assertThat(combine.graphWork().inputs().stream().filter(x->x.name().equals("validation")).findFirst().orElseThrow().artifactId()).isEqualTo(validationArtifact);
+        assertThat(finish(combine,local(combine)).status()).isEqualTo(200);
+        assertThat(request("GET","/v1/tasks/"+root,CALLER,null).field("$.status")).isEqualTo("COMPLETED");
+        assertThat(request("GET","/v1/tasks/"+root,CALLER,null).field("$.revision")).isEqualTo("4");
+        assertThat(count("cp_graph")).isEqualTo(1);assertThat(count("cp_attempt")).isEqualTo(4);assertThat(count("cp_inbox")).isEqualTo(1);
+        assertThat(count("cp_a2a_interaction")).isEqualTo(1);
+        assertThat(patch(graph,plan,1,"patch-1",CALLER).field("$.graph.status")).isEqualTo("COMPLETED");
+        assertThat(replan(graph,2,CALLER).status()).isEqualTo(409);
+    }
+
+    @Test void concurrentReplansHaveOneWinnerAndCanReplanAgainWithoutRepeatingPrepare()throws Exception{
+        var initial=plannedGraph("goal.analysis","race-patch");String graph=initial.field("$.graph.graphId"),root=initial.field("$.graph.rootTaskId");
+        Lease prepare=claim();assertThat(finish(prepare,local(prepare)).status()).isEqualTo(200);
+        db.update("UPDATE cp_planning_catalog SET enabled=false,revision=revision+1 WHERE action_id='analyze'");
+        String first=replan(graph,1,CALLER).field("$.plan.planId"),second=replan(graph,1,CALLER).field("$.plan.planId");
+        var gate=new CountDownLatch(1);
+        try(var pool=Executors.newFixedThreadPool(2)){
+            var a=pool.submit(()->{gate.await();return patch(graph,first,1,"race-a",CALLER);});
+            var b=pool.submit(()->{gate.await();return patch(graph,second,1,"race-b",CALLER);});
+            gate.countDown();
+            assertThat(Set.of(a.get(30,TimeUnit.SECONDS).status(),b.get(30,TimeUnit.SECONDS).status())).containsExactlyInAnyOrder(201,409);
+        }
+        assertThat(count("cp_graph")).isEqualTo(1);assertThat(count("cp_graph_revision_history")).isEqualTo(2);
+        assertThat(count("cp_attempt")).isEqualTo(1);
+        // Revision 3 can make a new explicit selection after the remote capability is re-enabled.
+        db.update("UPDATE cp_planning_catalog SET enabled=true,revision=revision+1 WHERE action_id='analyze'");
+        var next=replan(graph,2,CALLER);assertThat(next.field("$.plan.proposal.totalCost")).isEqualTo("2");
+        var patched=patch(graph,next.field("$.plan.planId"),2,"third",CALLER);
+        assertThat(patched.status()).isEqualTo(201);assertThat(patched.field("$.graph.graphRevision")).isEqualTo("3");
+        assertThat(count("cp_graph_revision_history")).isEqualTo(3);assertThat(count("cp_attempt")).isEqualTo(1);
+        var lease=claim();assertThat(lease.graphWork().nodeId()).isEqualTo("r3-analyze");
+        try(var a=new Peer(true)){assertThat(finish(lease,new A2AWorkerClient(json).execute(lease,a.registration())).status()).isEqualTo(200);}
+        assertThat(request("GET","/v1/tasks/"+root,CALLER,null).field("$.revision")).isEqualTo("5");
+        assertThat(count("cp_attempt")).isEqualTo(2);assertThat(count("cp_inbox")).isEqualTo(1);
+    }
+
+    @Test void unchangedGraphRevisionDoesNotMeanUnchangedCompletedEvidence()throws Exception{
+        var initial=plannedGraph("goal.analysis","new-evidence");String graph=initial.field("$.graph.graphId");
+        Lease prepare=claim();
+        String p=replan(graph,1,CALLER).field("$.plan.planId");
+        assertThat(finish(prepare,local(prepare)).status()).isEqualTo(200);
+        var stale=patch(graph,p,1,"stale-evidence",CALLER);
+        assertThat(stale.status()).isEqualTo(409);
+        assertThat(stale.body()).containsIgnoringCase("evidence changed");
+        assertThat(count("cp_graph_revision_history")).isEqualTo(1);
+        assertThat(db.queryForObject("SELECT count(*) FROM cp_task WHERE status='CANCELED'",Long.class)).isZero();
+        assertThat(count("cp_attempt")).isEqualTo(1);
+    }
+
+    @Test void runningEvenExpiredAttemptCannotBeReplacedWithoutReconciliation()throws Exception{
+        var initial=plannedGraph("goal.prepared","running");String graph=initial.field("$.graph.graphId");
+        Lease running=claim();
+        db.update("UPDATE cp_attempt SET expires_at=clock_timestamp()-interval '1 second' WHERE attempt_id=?",running.attemptId());
+        var p=replan(graph,1,CALLER);
+        assertThat(p.status()).isEqualTo(201);
+        var rejected=patch(graph,p.field("$.plan.planId"),1,"running-denied",CALLER);
+        assertThat(rejected.status()).isEqualTo(409);assertThat(rejected.body()).containsIgnoringCase("reconcile");
+        assertThat(count("cp_graph_revision_history")).isEqualTo(1);
+        assertThat(count("cp_attempt")).isEqualTo(1);
+        assertThat(request("GET","/v1/tasks/"+running.controlTaskId(),CALLER,null).field("$.status")).isEqualTo("RUNNING");
+    }
+
+    @Test void patchDoesNotDeadlockWorkerDispatchRowLock()throws Exception{
+        var initial=plannedGraph("goal.prepared","dispatch-race");String graph=initial.field("$.graph.graphId");
+        String plan=replan(graph,1,CALLER).field("$.plan.planId");
+        String pending=db.queryForObject("SELECT control_task_id FROM cp_graph_node WHERE graph_id=?",String.class,graph);
+        var held=new CountDownLatch(1);var release=new CountDownLatch(1);
+        try(var pool=Executors.newSingleThreadExecutor()){
+            var locker=pool.submit(()->tx.executeWithoutResult(s->{
+                db.queryForObject("SELECT consumed FROM cp_dispatch WHERE control_task_id=? FOR UPDATE",Boolean.class,pending);
+                held.countDown();
+                try{if(!release.await(10,TimeUnit.SECONDS))throw new IllegalStateException("test latch timed out");}
+                catch(InterruptedException e){Thread.currentThread().interrupt();throw new IllegalStateException(e);}
+            }));
+            assertThat(held.await(5,TimeUnit.SECONDS)).isTrue();
+            try{
+                var rejected=patch(graph,plan,1,"busy",CALLER);
+                assertThat(rejected.status()).withFailMessage(rejected.body()).isEqualTo(409);
+                assertThat(rejected.body()).containsIgnoringCase("worker transition");
+            }finally{release.countDown();}
+            locker.get(10,TimeUnit.SECONDS);
+        }
+        assertThat(count("cp_graph_revision_history")).isEqualTo(1);
+        assertThat(request("GET","/v1/tasks/"+pending,CALLER,null).field("$.status")).isEqualTo("ACCEPTED");
+        // Same plan can now be safely applied, no prior operation committed.
+        assertThat(patch(graph,plan,1,"busy",CALLER).status()).isEqualTo(201);
+        assertThat(request("GET","/v1/tasks/"+pending,CALLER,null).field("$.status")).isEqualTo("CANCELED");
+    }
+
+    @Test void replanCannotApplyWithChangedCatalogOrTamperedCapability()throws Exception{
+        var initial=plannedGraph("goal.analysis","patch-catalog");String graph=initial.field("$.graph.graphId");
+        var prep=claim();assertThat(finish(prep,local(prep)).status()).isEqualTo(200);
+        var p=replan(graph,1,CALLER);String id=p.field("$.plan.planId");
+        db.update("UPDATE cp_planning_catalog SET enabled=false,revision=revision+1 WHERE action_id='analyze'");
+        assertThat(patch(graph,id,1,"stale-catalog",CALLER).status()).isEqualTo(409);
+        var fresh=replan(graph,1,CALLER);String altered=fresh.field("$.plan.planId");
+        String raw=db.queryForObject("SELECT proposal_json FROM cp_plan_proposal WHERE plan_id=?",String.class,altered);
+        db.update("UPDATE cp_plan_proposal SET proposal_json=? WHERE plan_id=?",raw.replace("cap.analyze-local","cap.fixture-update"),altered);
+        assertThat(patch(graph,altered,1,"tamper",CALLER).status()).isEqualTo(422);
+        assertThat(count("cp_graph_revision_history")).isEqualTo(1);
+        assertThat(db.queryForObject("SELECT count(*) FROM cp_graph_node WHERE retired_revision IS NOT NULL",Long.class)).isZero();
+        assertThat(count("cp_attempt")).isEqualTo(1);assertThat(count("cp_governed_action")).isZero();
+    }
 }

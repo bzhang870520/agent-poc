@@ -6,7 +6,7 @@ import java.util.List;
 public final class Contracts {
     private Contracts() {}
     public enum PrincipalType { AGENT, WORKER, HUMAN }
-    public enum TaskState { ACCEPTED, RUNNING, WAITING_APPROVAL, RECONCILING, FAILED, COMPLETED }
+    public enum TaskState { ACCEPTED, RUNNING, WAITING_APPROVAL, RECONCILING, FAILED, COMPLETED, CANCELED }
     public record Principal(String tenantId, String principalId, PrincipalType type) {}
     public record CreateTask(String requestedCapabilityId, String capabilityVersion,
                              String inputArtifactRef, String submissionKey) {}

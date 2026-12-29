@@ -33,6 +33,9 @@ public class PlanService {
     }
     public record Propose(String goalId,String inputArtifactRef,List<EvidenceRef> evidenceRefs,String plannerKind){}
     public record Admit(String planId,String submissionKey){}
+    public record ProposeReplan(long expectedGraphRevision){}
+    public record ApplyReplan(String planId,long expectedGraphRevision,String patchKey){}
+    public record ReplanView(String graphId,long expectedGraphRevision,PlanView plan){}
     public record PlanView(String planId,String inputArtifactRef,GoalSpec goal,ContextSnapshot snapshot,EvidenceSet evidence,
                            String catalogRevisionDigest,PlanProposal proposal,String plannerKind,PlannerMetrics metrics){}
     private record Stored(String id,String tenant,String caller,String input,String goal,String catalog,
@@ -83,6 +86,8 @@ public class PlanService {
             !KEY.matcher(request.submissionKey()).matches()||request.submissionKey().startsWith("internal:"))throw Failure.bad("Invalid plan admission");
         return tx.execute(s->{
             Stored p=load(caller,request.planId(),true);
+            if(Boolean.TRUE.equals(db.queryForObject("SELECT EXISTS(SELECT 1 FROM cp_graph_replan_proposal WHERE plan_id=?)",Boolean.class,p.id())))
+                throw Failure.conflict("Replan proposal is scoped to an existing graph");
             // One accepted graph per immutable proposal. Replay does not re-plan or grant new authority.
             var existing=db.query("SELECT graph_id,submission_key FROM cp_graph_plan WHERE plan_id=?",
                 (r,n)->Map.entry(r.getString(1),r.getString(2)),p.id());
@@ -100,6 +105,79 @@ public class PlanService {
                 throw new Failure(422,"PLAN_NOT_EXECUTABLE","Proposal is already satisfied, unreachable, or search limited");
             PlannedGraph graph=compiler.compile(p.id(),registry.goal(p.goal()),current,available.actions(),p.proposal());
             return graphs.admitPlanned(caller,new CreateGraph(request.submissionKey(),p.input()),graph);
+        });
+    }
+
+    private record ReplanPrepared(ReplanBasis basis,GoalSpec goal,PlanningCatalog.Enabled available,Snapshot snapshot){}
+    /** Read current confirmed evidence from this graph, never from caller-supplied replan assertions. */
+    private ReplanPrepared prepareReplan(Principal caller,ReplanBasis basis,String snapshotId){
+        Stored previous=load(caller,basis.planId(),false);
+        // Include verified external evidence already in the accepted plan and all newly completed nodes.
+        // Exact duplicates only are coalesced; conflicting predicates are rejected by ConditionProvider.
+        var refs=new LinkedHashSet<EvidenceRef>();
+        previous.evidence().evidence().forEach(e->refs.add(new EvidenceRef(e.artifactId(),e.version())));
+        basis.completed().forEach(e->refs.add(new EvidenceRef(e.artifactId(),e.version())));
+        var current=conditions.snapshot(caller,basis.inputArtifactRef(),snapshotId,List.copyOf(refs));
+        return new ReplanPrepared(basis,registry.goal(previous.goal()),registry.enabled(),current);
+    }
+    public ReplanView proposeReplan(Principal caller,String graphId,ProposeReplan request){
+        policy.checkAdmission(caller);
+        if(graphId==null||!KEY.matcher(graphId).matches()||request==null||request.expectedGraphRevision()<1)
+            throw Failure.bad("Invalid replan request");
+        // Short read snapshot transaction, then pure bounded planner outside DB locks.
+        ReplanPrepared prepared=tx.execute(s->prepareReplan(caller,
+            graphs.replanBasis(caller,graphId,request.expectedGraphRevision(),false),UUID.randomUUID().toString()));
+        PlannerRun run=planners.get("BOUNDED_GOAP").run(prepared.goal(),prepared.snapshot().context(),prepared.available().actions());
+        return tx.execute(s->{
+            String id=UUID.randomUUID().toString();
+            db.update("""
+                INSERT INTO cp_plan_proposal(plan_id,tenant_id,caller_id,input_artifact_ref,goal_id,catalog_digest,
+                  evidence_json,snapshot_json,proposal_json,planner_kind,planner_metrics_json) VALUES (?,?,?,?,?,?,?,?,?,?,?)
+                """,id,caller.tenantId(),caller.principalId(),prepared.basis().inputArtifactRef(),prepared.goal().goalId(),
+                prepared.available().revisionDigest(),json.writeValueAsString(prepared.snapshot().evidence()),
+                json.writeValueAsString(prepared.snapshot().context()),json.writeValueAsString(run.proposal()),"BOUNDED_GOAP",json.writeValueAsString(run.metrics()));
+            db.update("INSERT INTO cp_graph_replan_proposal VALUES (?,?,?)",id,graphId,request.expectedGraphRevision());
+            return new ReplanView(graphId,request.expectedGraphRevision(),new PlanView(id,prepared.basis().inputArtifactRef(),prepared.goal(),
+                prepared.snapshot().context(),prepared.snapshot().evidence(),prepared.available().revisionDigest(),run.proposal(),"BOUNDED_GOAP",run.metrics()));
+        });
+    }
+    public GraphAdmission applyReplan(Principal caller,String graphId,ApplyReplan request){
+        policy.checkAdmission(caller);
+        if(graphId==null||!KEY.matcher(graphId).matches()||request==null||request.planId()==null||!KEY.matcher(request.planId()).matches()
+                ||request.patchKey()==null||!KEY.matcher(request.patchKey()).matches()||request.patchKey().startsWith("internal:")
+                ||request.expectedGraphRevision()<1)throw Failure.bad("Invalid patch request");
+        return tx.execute(s->{
+            // Serialize one immutable proposal; graph root/child lock and graph CAS serialize competing proposals.
+            Stored plan=load(caller,request.planId(),true);
+            var scope=db.query("SELECT graph_id,expected_graph_revision FROM cp_graph_replan_proposal WHERE plan_id=?",
+                (r,n)->Map.entry(r.getString(1),r.getLong(2)),plan.id());
+            if(scope.isEmpty()||!scope.getFirst().getKey().equals(graphId)||scope.getFirst().getValue()!=request.expectedGraphRevision())
+                throw Failure.conflict("Proposal is not scoped to this graph revision");
+            record Applied(String graph,String key,long prior){}
+            var prior=db.query("SELECT graph_id,patch_key,prior_revision FROM cp_graph_revision_history WHERE plan_id=?",
+                (r,n)->new Applied(r.getString(1),r.getString(2),r.getLong(3)),plan.id());
+            if(!prior.isEmpty()){
+                var winner=prior.getFirst();
+                if(!graphId.equals(winner.graph())||!request.patchKey().equals(winner.key())||request.expectedGraphRevision()!=winner.prior())
+                    throw Failure.conflict("Patch proposal already consumed under another identity");
+                return new GraphAdmission(graphs.get(caller,graphId),true);
+            }
+            // Root lock + NOWAIT dispatch/child locks: do not race a Worker that may have claimed a node.
+            ReplanBasis basis=graphs.replanBasis(caller,graphId,request.expectedGraphRevision(),true);
+            if(Boolean.TRUE.equals(db.queryForObject("""
+                SELECT EXISTS(SELECT 1 FROM cp_graph_revision_history WHERE graph_id=? AND patch_key=?)
+                """,Boolean.class,graphId,request.patchKey())))throw Failure.conflict("Patch key already used");
+            ReplanPrepared current=prepareReplan(caller,basis,plan.snapshot().snapshotId());
+            if(!current.goal().goalId().equals(plan.goal())||!basis.inputArtifactRef().equals(plan.input()))
+                throw Failure.conflict("Replan goal or seed changed");
+            if(!current.available().revisionDigest().equals(plan.catalog()))throw Failure.conflict("Capability catalog changed; generate a new replan");
+            // Evidence may advance without a graph revision change through a newly completed node.
+            if(!current.snapshot().context().equals(plan.snapshot())||!current.snapshot().evidence().equals(plan.evidence()))
+                throw Failure.conflict("Completed evidence changed; generate a new replan");
+            if(plan.proposal().outcome()!=Outcome.FOUND)
+                throw new Failure(422,"PLAN_NOT_EXECUTABLE","Remaining goal is already satisfied, unreachable or search limited");
+            PlannedGraph compiled=compiler.compile(plan.id(),current.goal(),current.snapshot(),current.available().actions(),plan.proposal());
+            return graphs.applyReplan(caller,graphId,request.expectedGraphRevision(),request.patchKey(),compiled);
         });
     }
 }

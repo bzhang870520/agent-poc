@@ -110,7 +110,7 @@ CREATE TABLE IF NOT EXISTS cp_a2a_interaction (
 -- M3 prototype additive evolution; these ALTERs are not production migration scripts.
 ALTER TABLE cp_task DROP CONSTRAINT IF EXISTS cp_task_status_check;
 ALTER TABLE cp_task ADD CONSTRAINT cp_task_status_check
-  CHECK (status IN ('ACCEPTED','RUNNING','WAITING_APPROVAL','RECONCILING','FAILED','COMPLETED'));
+  CHECK (status IN ('ACCEPTED','RUNNING','WAITING_APPROVAL','RECONCILING','FAILED','COMPLETED','CANCELED'));
 ALTER TABLE cp_attempt DROP CONSTRAINT IF EXISTS cp_attempt_control_task_id_key;
 ALTER TABLE cp_attempt DROP CONSTRAINT IF EXISTS cp_attempt_status_check;
 ALTER TABLE cp_attempt ADD CONSTRAINT cp_attempt_status_check CHECK (status IN ('RUNNING','SUCCEEDED','EXPIRED','FAILED'));
@@ -226,3 +226,43 @@ CREATE TABLE IF NOT EXISTS cp_plan_node (
 -- M5 provider and observational metrics are proposal provenance, never execution authority.
 ALTER TABLE cp_plan_proposal ADD COLUMN IF NOT EXISTS planner_kind text NOT NULL DEFAULT 'BOUNDED_GOAP';
 ALTER TABLE cp_plan_proposal ADD COLUMN IF NOT EXISTS planner_metrics_json text;
+
+-- M6 quiescent, versioned replan in the same Root; never delete historical nodes or edges.
+ALTER TABLE cp_graph DROP CONSTRAINT IF EXISTS cp_graph_graph_revision_check;
+ALTER TABLE cp_graph ADD CONSTRAINT cp_graph_graph_revision_check CHECK(graph_revision>0);
+ALTER TABLE cp_graph_node ADD COLUMN IF NOT EXISTS introduced_revision bigint NOT NULL DEFAULT 1;
+ALTER TABLE cp_graph_node ADD COLUMN IF NOT EXISTS retired_revision bigint;
+CREATE TABLE IF NOT EXISTS cp_graph_revision_history (
+    graph_id text NOT NULL REFERENCES cp_graph(graph_id),
+    graph_revision bigint NOT NULL CHECK(graph_revision>0),
+    plan_id text NOT NULL UNIQUE REFERENCES cp_plan_proposal(plan_id),
+    terminal_node_id text NOT NULL,
+    patch_key text,
+    prior_revision bigint,
+    applied_at timestamptz NOT NULL DEFAULT clock_timestamp(),
+    PRIMARY KEY(graph_id,graph_revision),
+    UNIQUE(graph_id,patch_key),
+    CHECK ((graph_revision=1 AND prior_revision IS NULL AND patch_key IS NULL)
+        OR (graph_revision>1 AND prior_revision=graph_revision-1 AND patch_key IS NOT NULL))
+);
+-- Backfill initial immutable plan links if re-opening a previous PoC database.
+INSERT INTO cp_graph_revision_history(graph_id,graph_revision,plan_id,terminal_node_id)
+ SELECT graph_id,1,plan_id,terminal_node_id FROM cp_graph_plan ON CONFLICT DO NOTHING;
+-- A replan proposal has explicit graph scope and expected revision; cannot become a new root.
+CREATE TABLE IF NOT EXISTS cp_graph_replan_proposal (
+    plan_id text PRIMARY KEY REFERENCES cp_plan_proposal(plan_id),
+    graph_id text NOT NULL REFERENCES cp_graph(graph_id),
+    expected_graph_revision bigint NOT NULL CHECK(expected_graph_revision>0)
+);
+ALTER TABLE cp_graph_node DROP CONSTRAINT IF EXISTS cp_graph_node_revision_interval;
+ALTER TABLE cp_graph_node ADD CONSTRAINT cp_graph_node_revision_interval
+ CHECK (introduced_revision>0 AND (retired_revision IS NULL OR retired_revision>introduced_revision));
+ALTER TABLE cp_graph_revision_history DROP CONSTRAINT IF EXISTS cp_graph_history_terminal_fk;
+ALTER TABLE cp_graph_revision_history ADD CONSTRAINT cp_graph_history_terminal_fk FOREIGN KEY(graph_id,terminal_node_id)
+ REFERENCES cp_graph_node(graph_id,node_id) DEFERRABLE INITIALLY DEFERRED;
+ALTER TABLE cp_graph_revision_history DROP CONSTRAINT IF EXISTS cp_graph_history_prior_fk;
+ALTER TABLE cp_graph_revision_history ADD CONSTRAINT cp_graph_history_prior_fk FOREIGN KEY(graph_id,prior_revision)
+ REFERENCES cp_graph_revision_history(graph_id,graph_revision);
+ALTER TABLE cp_graph_replan_proposal DROP CONSTRAINT IF EXISTS cp_replan_revision_fk;
+ALTER TABLE cp_graph_replan_proposal ADD CONSTRAINT cp_replan_revision_fk FOREIGN KEY(graph_id,expected_graph_revision)
+ REFERENCES cp_graph_revision_history(graph_id,graph_revision);

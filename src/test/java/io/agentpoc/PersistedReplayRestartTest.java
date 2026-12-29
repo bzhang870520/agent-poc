@@ -213,4 +213,40 @@ class PersistedReplayRestartTest {
             }
         }
     }
+
+    @Test void patchedGraphAndRetiredTaskSurviveServerRestart()throws Exception{
+        try(var pg=EmbeddedPostgres.builder().start()){
+            String graph,root,patchPlan,retired;
+            try(var first=start(pg)){
+                var proposal=post(first,"/v1/plans:propose",CALLER,Map.of("goalId","goal.analysis","inputArtifactRef","artifact://sample@v1"));
+                assertThat(proposal.code()).isEqualTo(201);
+                var admission=post(first,"/v1/task-graphs:admit-plan",CALLER,Map.of("planId",proposal.field("$.planId"),"submissionKey","restart-patch"));
+                graph=admission.field("$.graph.graphId");root=admission.field("$.graph.rootTaskId");
+                var p=claim(first);assertThat(complete(first,p,fixtureResult(p)).code()).isEqualTo(200);
+                var db=first.getBean(JdbcTemplate.class);
+                retired=db.queryForObject("SELECT control_task_id FROM cp_graph_node WHERE graph_id=? AND node_id='analyze'",String.class,graph);
+                db.update("UPDATE cp_planning_catalog SET enabled=false,revision=revision+1 WHERE action_id='analyze'");
+                var plan=post(first,"/v1/task-graphs/"+graph+":propose-replan",CALLER,Map.of("expectedGraphRevision",1));
+                assertThat(plan.code()).isEqualTo(201);patchPlan=plan.field("$.plan.planId");
+                var patch=post(first,"/v1/task-graphs/"+graph+":apply-replan",CALLER,Map.of("planId",patchPlan,"expectedGraphRevision",1,"patchKey","restart-patch-1"));
+                assertThat(patch.code()).withFailMessage(patch.body()).isEqualTo(201);
+                assertThat(patch.field("$.graph.graphRevision")).isEqualTo("2");
+            }
+            try(var restarted=start(pg)){
+                assertThat(request(restarted,"GET","/v1/tasks/"+retired,CALLER,null).field("$.status")).isEqualTo("CANCELED");
+                assertThat(request(restarted,"GET","/v1/task-graphs/"+graph,CALLER,null).field("$.graphRevision")).isEqualTo("2");
+                var replay=post(restarted,"/v1/task-graphs/"+graph+":apply-replan",CALLER,Map.of("planId",patchPlan,"expectedGraphRevision",1,"patchKey","restart-patch-1"));
+                assertThat(replay.code()).isEqualTo(200);assertThat(replay.field("$.replayed")).isEqualTo("true");
+                Lease next=claim(restarted);assertThat(next.capabilityId()).isEqualTo(GraphService.ANALYZE_LOCAL);
+                assertThat(complete(restarted,next,fixtureResult(next)).code()).isEqualTo(200);
+                assertThat(request(restarted,"GET","/v1/tasks/"+root,CALLER,null).field("$.revision")).isEqualTo("4");
+                assertThat(request(restarted,"GET","/v1/tasks/"+root,CALLER,null).field("$.status")).isEqualTo("COMPLETED");
+                var db=restarted.getBean(JdbcTemplate.class);
+                assertThat(db.queryForObject("SELECT count(*) FROM cp_graph",Long.class)).isEqualTo(1);
+                assertThat(db.queryForObject("SELECT count(*) FROM cp_graph_revision_history",Long.class)).isEqualTo(2);
+                assertThat(db.queryForObject("SELECT count(*) FROM cp_attempt",Long.class)).isEqualTo(2);
+                assertThat(db.queryForObject("SELECT count(*) FROM cp_inbox",Long.class)).isEqualTo(1);
+            }
+        }
+    }
 }
