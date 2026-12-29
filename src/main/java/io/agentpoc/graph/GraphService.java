@@ -22,6 +22,7 @@ public class GraphService {
     public static final String ROOT = "cap.fixture-graph";
     public static final String PREPARE = "cap.prepare";
     public static final String ANALYZE = "cap.analyze";
+    public static final String ANALYZE_LOCAL = "cap.analyze-local";
     public static final String VALIDATE = "cap.validate";
     public static final String COMBINE = "cap.combine";
     private static final String VERSION = FixtureRegistry.VERSION;
@@ -34,10 +35,15 @@ public class GraphService {
         this.db=db;this.tx=tx;this.policy=policy;
     }
     public record CreateGraph(String submissionKey,String inputArtifactRef) {}
-    public record Node(String nodeId,String capabilityId,String controlTaskId,String status,String artifactId) {}
+    public record Node(String nodeId,String capabilityId,String controlTaskId,String status,String artifactId,
+                       String actionId,String actionVersion,Long catalogRevision,String blockedReason) {}
     public record Edge(String sourceNodeId,String targetNodeId,String inputName) {}
-    public record GraphView(String graphId,String rootTaskId,long graphRevision,String status,List<Node> nodes,List<Edge> edges) {}
+    public record GraphView(String graphId,String rootTaskId,long graphRevision,String status,List<Node> nodes,List<Edge> edges,
+                            String planId,String terminalNodeId) {}
     public record GraphAdmission(GraphView graph,boolean replayed) {}
+    public record PlannedNode(String nodeId,String capabilityId,String actionId,String actionVersion){}
+    public record InitialInput(String nodeId,String inputName,String artifactId,int version){}
+    public record PlannedGraph(String planId,String terminalNodeId,List<PlannedNode> nodes,List<Edge> edges,List<InitialInput> inputs){}
     private record Root(String id,String tenant,String caller,String input,String intent) {}
     private record Candidate(String nodeId,String capability) {}
     private static String id(){return UUID.randomUUID().toString();}
@@ -45,12 +51,15 @@ public class GraphService {
         try{return HexFormat.of().formatHex(MessageDigest.getInstance("SHA-256").digest(value.getBytes(StandardCharsets.UTF_8)));}
         catch(Exception e){throw new IllegalStateException(e);}
     }
-    public GraphAdmission admit(Principal caller,CreateGraph request){
+    public GraphAdmission admit(Principal caller,CreateGraph request){return admitInternal(caller,request,null);}
+    // Only invoked by the independent PlanAdmissionService after compiling and validating a stored proposal.
+    public GraphAdmission admitPlanned(Principal caller,CreateGraph request,PlannedGraph plan){return admitInternal(caller,request,plan);}
+    private GraphAdmission admitInternal(Principal caller,CreateGraph request,PlannedGraph plan){
         policy.checkAdmission(caller);
         if(request==null || request.submissionKey()==null || !KEY.matcher(request.submissionKey()).matches()
                 || request.submissionKey().startsWith("internal:") || request.inputArtifactRef()==null
                 || !INPUT.matcher(request.inputArtifactRef()).matches()) throw Failure.bad("Invalid graph input or submission key");
-        String intent=hash(ROOT+"\n"+VERSION+"\n"+request.inputArtifactRef());
+        String intent=hash(ROOT+"\n"+VERSION+"\n"+request.inputArtifactRef()+(plan==null?"":"\nplan:"+plan.planId()));
         return tx.execute(s->{
             String root=id(),graph=id();
             int inserted=db.update("""
@@ -69,9 +78,22 @@ public class GraphService {
             }
             event(root,1,"TaskAccepted");event(root,2,"GraphStarted");
             db.update("INSERT INTO cp_graph VALUES (?,?,1)",graph,root);
-            node(graph,"prepare",PREPARE);node(graph,"analyze",ANALYZE);node(graph,"validate",VALIDATE);node(graph,"combine",COMBINE);
-            edge(graph,"prepare","analyze","prepared");edge(graph,"prepare","validate","prepared");
-            edge(graph,"analyze","combine","analysis");edge(graph,"validate","combine","validation");
+            if(plan==null){
+                node(graph,"prepare",PREPARE);node(graph,"analyze",ANALYZE);node(graph,"validate",VALIDATE);node(graph,"combine",COMBINE);
+                edge(graph,"prepare","analyze","prepared");edge(graph,"prepare","validate","prepared");
+                edge(graph,"analyze","combine","analysis");edge(graph,"validate","combine","validation");
+            }else{
+                db.update("INSERT INTO cp_graph_plan VALUES (?,?,?,?)",graph,plan.planId(),plan.terminalNodeId(),request.submissionKey());
+                for(var n:plan.nodes()){
+                    node(graph,n.nodeId(),n.capabilityId());
+                    db.update("""
+                        INSERT INTO cp_plan_node(graph_id,node_id,action_id,action_version,catalog_revision)
+                        SELECT ?,?,?,?,revision FROM cp_planning_catalog WHERE action_id=?
+                        """,graph,n.nodeId(),n.actionId(),n.actionVersion(),n.actionId());
+                }
+                for(var e:plan.edges())edge(graph,e.sourceNodeId(),e.targetNodeId(),e.inputName());
+                for(var i:plan.inputs())db.update("INSERT INTO cp_graph_input VALUES (?,?,?,?,?)",graph,i.nodeId(),i.inputName(),i.artifactId(),i.version());
+            }
             releaseReady(graph,new Root(root,caller.tenantId(),caller.principalId(),request.inputArtifactRef(),intent));
             return new GraphAdmission(view(caller,graph),false);
         });
@@ -86,19 +108,27 @@ public class GraphService {
     private GraphView view(Principal caller,String graph){
         // Lock root on read so node statuses and graph projection are from a consistent coordination boundary.
         var roots=db.query("""
-            SELECT g.root_task_id,g.graph_revision,t.status FROM cp_graph g JOIN cp_task t ON t.control_task_id=g.root_task_id
+            SELECT g.root_task_id,g.graph_revision,t.status,p.plan_id,COALESCE(p.terminal_node_id,'combine')
+            FROM cp_graph g JOIN cp_task t ON t.control_task_id=g.root_task_id LEFT JOIN cp_graph_plan p USING(graph_id)
             WHERE g.graph_id=? AND t.tenant_id=? AND t.caller_principal_id=? FOR SHARE OF t
-            """,(r,n)->new GraphView(graph,r.getString(1),r.getLong(2),r.getString(3),List.of(),List.of()),
+            """,(r,n)->new GraphView(graph,r.getString(1),r.getLong(2),r.getString(3),List.of(),List.of(),r.getString(4),r.getString(5)),
             graph,caller.tenantId(),caller.principalId());
         if(roots.isEmpty())throw Failure.missing();
         var root=roots.getFirst();
         var nodes=db.query("""
-            SELECT n.node_id,n.capability_id,n.control_task_id,COALESCE(t.status,'WAITING'),t.artifact_id
-            FROM cp_graph_node n LEFT JOIN cp_task t USING(control_task_id) WHERE n.graph_id=? ORDER BY n.node_id
-            """,(r,n)->new Node(r.getString(1),r.getString(2),r.getString(3),r.getString(4),r.getString(5)),graph);
+            SELECT n.node_id,n.capability_id,n.control_task_id,COALESCE(t.status,'WAITING'),t.artifact_id,
+                p.action_id,p.action_version,p.catalog_revision,
+                CASE WHEN t.status IS DISTINCT FROM 'COMPLETED' AND NOT c.enabled THEN 'CAPABILITY_DISABLED'
+                     WHEN t.status IS DISTINCT FROM 'COMPLETED' AND c.revision<>p.catalog_revision THEN 'CAPABILITY_REVISION_CHANGED'
+                     ELSE NULL END
+            FROM cp_graph_node n LEFT JOIN cp_task t USING(control_task_id)
+            LEFT JOIN cp_plan_node p USING(graph_id,node_id) LEFT JOIN cp_planning_catalog c USING(action_id)
+            WHERE n.graph_id=? ORDER BY n.node_id
+            """,(r,n)->new Node(r.getString(1),r.getString(2),r.getString(3),r.getString(4),r.getString(5),
+                r.getString(6),r.getString(7),r.getObject(8,Long.class),r.getString(9)),graph);
         var edges=db.query("SELECT source_node_id,target_node_id,input_name FROM cp_graph_edge WHERE graph_id=? ORDER BY target_node_id,input_name",
             (r,n)->new Edge(r.getString(1),r.getString(2),r.getString(3)),graph);
-        return new GraphView(graph,root.rootTaskId(),root.graphRevision(),root.status(),nodes,edges);
+        return new GraphView(graph,root.rootTaskId(),root.graphRevision(),root.status(),nodes,edges,root.planId(),root.terminalNodeId());
     }
     private void event(String task,long revision,String type){
         db.update("INSERT INTO cp_task_event(control_task_id,task_revision,event_type) VALUES (?,?,?)",task,revision,type);
@@ -147,14 +177,21 @@ public class GraphService {
             """,(r,n)->new GraphInput(r.getString(1),r.getString(2),r.getInt(3),r.getString(4)),node.graphId(),node.nodeId());
         return new GraphWork(node.graphId(),node.nodeId(),inputs);
     }
+    public void checkCurrentCapability(String task){
+        var current=db.query("""
+            SELECT c.enabled AND c.revision=p.catalog_revision FROM cp_graph_node n JOIN cp_plan_node p USING(graph_id,node_id)
+            JOIN cp_planning_catalog c USING(action_id) WHERE n.control_task_id=? FOR SHARE OF c
+            """,(r,n)->r.getBoolean(1),task);
+        if(!current.isEmpty()&&!current.getFirst())throw Failure.forbidden();
+    }
     public static boolean remote(String capability){return ANALYZE.equals(capability)||VALIDATE.equals(capability);}
     public static String peer(String cap){return ANALYZE.equals(cap)?"fixture-agent-a":"fixture-agent-b";}
     public static String skill(String cap){return ANALYZE.equals(cap)?"analyze-artifact":"validate-artifact";}
     public static String expected(String cap,String original,GraphWork work){
         return switch(cap){
             case PREPARE -> {if(!work.inputs().isEmpty())throw Failure.bad("Unexpected prepare input");yield "prepared:"+original;}
-            case ANALYZE, VALIDATE -> {if(work.inputs().size()!=1 || !work.inputs().getFirst().name().equals("prepared")) throw Failure.bad("Missing prepared artifact");
-                yield (ANALYZE.equals(cap)?"analyzed:":"checked:")+work.inputs().getFirst().contents();}
+            case ANALYZE, ANALYZE_LOCAL, VALIDATE -> {if(work.inputs().size()!=1 || !work.inputs().getFirst().name().equals("prepared")) throw Failure.bad("Missing prepared artifact");
+                yield ((ANALYZE.equals(cap)||ANALYZE_LOCAL.equals(cap))?"analyzed:":"checked:")+work.inputs().getFirst().contents();}
             case COMBINE -> {if(work.inputs().size()!=2 || !work.inputs().get(0).name().equals("analysis") || !work.inputs().get(1).name().equals("validation"))
                 throw Failure.bad("Missing join inputs");yield "combined:"+work.inputs().get(0).contents()+"|"+work.inputs().get(1).contents();}
             default -> throw Failure.bad("Unknown graph capability");
@@ -186,7 +223,9 @@ public class GraphService {
             FROM cp_graph g JOIN cp_task t ON t.control_task_id=g.root_task_id WHERE g.graph_id=? FOR UPDATE OF t
             """,(r,n)->new Root(r.getString(1),r.getString(2),r.getString(3),r.getString(4),r.getString(5)),work.graphId()).getFirst();
         releaseReady(work.graphId(),root);
-        if(work.nodeId().equals("combine")){
+        String terminal=db.query("SELECT terminal_node_id FROM cp_graph_plan WHERE graph_id=?",(r,n)->r.getString(1),work.graphId())
+            .stream().findFirst().orElse("combine");
+        if(work.nodeId().equals(terminal)){
             String artifact="result-"+root.id();
             db.update("INSERT INTO cp_artifact VALUES (?,?,1,?)",artifact,root.id(),result);
             if(db.update("UPDATE cp_task SET status='COMPLETED',revision=3,artifact_id=? WHERE control_task_id=? AND status='RUNNING' AND revision=2",

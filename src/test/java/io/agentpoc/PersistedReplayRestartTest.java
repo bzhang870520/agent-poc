@@ -186,4 +186,31 @@ class PersistedReplayRestartTest {
             }
         }
     }
+
+    @Test void proposalSurvivesRestartAndIsAdmittedOnlyOnce()throws Exception{
+        try(var pg=EmbeddedPostgres.builder().start()){
+            String plan,graph,root;
+            try(var first=start(pg)){
+                var p=post(first,"/v1/plans:propose",CALLER,Map.of("goalId","goal.prepared","inputArtifactRef","artifact://sample@v1"));
+                assertThat(p.code()).isEqualTo(201);plan=p.field("$.planId");
+                assertThat(p.field("$.proposal.outcome")).isEqualTo("FOUND");
+                assertThat(first.getBean(JdbcTemplate.class).queryForObject("SELECT count(*) FROM cp_task",Long.class)).isZero();
+            }
+            try(var restarted=start(pg)){
+                assertThat(request(restarted,"GET","/v1/plans/"+plan,CALLER,null).field("$.proposal.totalCost")).isEqualTo("1");
+                var a=post(restarted,"/v1/task-graphs:admit-plan",CALLER,Map.of("planId",plan,"submissionKey","restart-plan"));
+                assertThat(a.code()).withFailMessage(a.body()).isEqualTo(201);graph=a.field("$.graph.graphId");root=a.field("$.graph.rootTaskId");
+                assertThat(post(restarted,"/v1/task-graphs:admit-plan",CALLER,Map.of("planId",plan,"submissionKey","restart-plan")).code()).isEqualTo(200);
+                var p=claim(restarted);
+                assertThat(complete(restarted,p,fixtureResult(p)).code()).isEqualTo(200);
+                assertThat(request(restarted,"GET","/v1/tasks/"+root,CALLER,null).field("$.status")).isEqualTo("COMPLETED");
+                assertThat(request(restarted,"GET","/v1/task-graphs/"+graph,CALLER,null).field("$.planId")).isEqualTo(plan);
+                var db=restarted.getBean(JdbcTemplate.class);
+                assertThat(db.queryForObject("SELECT count(*) FROM cp_plan_proposal",Long.class)).isEqualTo(1);
+                assertThat(db.queryForObject("SELECT count(*) FROM cp_graph",Long.class)).isEqualTo(1);
+                assertThat(db.queryForObject("SELECT count(*) FROM cp_attempt",Long.class)).isEqualTo(1);
+                assertThat(db.queryForObject("SELECT count(*) FROM cp_inbox",Long.class)).isEqualTo(1);
+            }
+        }
+    }
 }

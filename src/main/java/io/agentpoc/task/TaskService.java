@@ -127,6 +127,8 @@ public class TaskService {
             List<TaskRow> rows = db.query("""
                 SELECT t.* FROM cp_task t JOIN cp_dispatch d USING(control_task_id)
                 WHERE t.tenant_id=? AND t.binding_ref=? AND t.status='ACCEPTED' AND NOT d.consumed
+                AND NOT EXISTS(SELECT 1 FROM cp_graph_node n JOIN cp_plan_node p USING(graph_id,node_id)
+                  JOIN cp_planning_catalog c USING(action_id) WHERE n.control_task_id=t.control_task_id AND (NOT c.enabled OR c.revision<>p.catalog_revision))
                 ORDER BY d.created_at,t.control_task_id LIMIT 1 FOR UPDATE OF d SKIP LOCKED
                 """,TASK,worker.tenantId(),binding);
             if (rows.isEmpty()) return Optional.empty();
@@ -134,6 +136,7 @@ public class TaskService {
             policy.checkExecution(worker,selected.bindingRef());
             String taskId = selected.view().controlTaskId();
             TaskRow task=load(taskId,true);
+            graphs.checkCurrentCapability(taskId);
             if (task.view().status()!=TaskState.ACCEPTED) throw Failure.conflict("Task is not claimable");
             String attemptId=id();
             long epoch=db.queryForObject("SELECT COALESCE(max(lease_epoch),0)+1 FROM cp_attempt WHERE control_task_id=?",Long.class,taskId);
@@ -187,6 +190,7 @@ public class TaskService {
                 throw Failure.conflict("Attempt or lease is stale");
             }
             // Real M1 result contract is synthetic, read-only and deterministic; not a business side effect.
+            graphs.checkCurrentCapability(attempt.taskId());
             GraphWork graphWork=graphs.work(attempt.taskId());
             String expected=graphWork==null ? FixtureRegistry.expectedResult(task.view().inputArtifactRef())
                 : GraphService.expected(task.view().capabilityId(),task.view().inputArtifactRef(),graphWork);
