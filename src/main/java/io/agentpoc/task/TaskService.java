@@ -1,6 +1,7 @@
 package io.agentpoc.task;
 
 import io.agentpoc.domain.Contracts.*;
+import io.agentpoc.a2a.A2ADispatchService;
 import io.agentpoc.domain.Failure;
 import io.agentpoc.graph.GraphService;
 import io.agentpoc.governance.GovernanceService;
@@ -31,9 +32,10 @@ public class TaskService {
     private final FixturePolicy policy;
     private final GraphService graphs;
     private final ObjectMapper json;
+    private final A2ADispatchService a2a;
 
-    public TaskService(JdbcTemplate db, TransactionTemplate tx, FixtureRegistry registry, FixturePolicy policy, GraphService graphs, ObjectMapper json) {
-        this.db = db; this.tx = tx; this.registry = registry; this.policy = policy; this.graphs=graphs; this.json=json;
+    public TaskService(JdbcTemplate db, TransactionTemplate tx, FixtureRegistry registry, FixturePolicy policy, GraphService graphs, ObjectMapper json,A2ADispatchService a2a) {
+        this.db = db; this.tx = tx; this.registry = registry; this.policy = policy; this.graphs=graphs; this.json=json; this.a2a=a2a;
     }
 
     private record TaskRow(TaskView view, String tenant, String caller, String intentHash, String bindingRef) {}
@@ -196,21 +198,23 @@ public class TaskService {
                 : GraphService.expected(task.view().capabilityId(),task.view().inputArtifactRef(),graphWork);
             if(!expected.equals(completion.result()))
                 throw Failure.bad("Result does not satisfy fixture output contract");
+            if(graphWork!=null && GraphService.remote(task.view().capabilityId())) a2a.requireCompletion(attempt.taskId(),completion);
             if(graphWork!=null) graphs.recordRemote(attempt.taskId(),task.tenant(),task.view().capabilityId(),completion.a2aReceipt());
             else if(completion.a2aReceipt()!=null) throw Failure.bad("Unexpected A2A report");
+            long revision=task.view().revision()+1;
             String artifactId="result-"+attempt.taskId();
             db.update("INSERT INTO cp_artifact(artifact_id,control_task_id,version,contents) VALUES (?,?,1,?)",
                 artifactId,attempt.taskId(),completion.result());
-            db.update("INSERT INTO cp_runtime_event(attempt_id,event_id,producer_seq,lease_epoch,result_hash,applied_revision) VALUES (?,?,?,?,?,3)",
-                attemptId,completion.eventId(),completion.producerSequence(),completion.leaseEpoch(),resultHash);
+            db.update("INSERT INTO cp_runtime_event(attempt_id,event_id,producer_seq,lease_epoch,result_hash,applied_revision) VALUES (?,?,?,?,?,?)",
+                attemptId,completion.eventId(),completion.producerSequence(),completion.leaseEpoch(),resultHash,revision);
             db.update("UPDATE cp_attempt SET status='SUCCEEDED' WHERE attempt_id=?",attemptId);
-            int updated=db.update("UPDATE cp_task SET status='COMPLETED',revision=3,artifact_id=? WHERE control_task_id=? AND status='RUNNING' AND revision=2",
-                artifactId,attempt.taskId());
+            int updated=db.update("UPDATE cp_task SET status='COMPLETED',revision=?,artifact_id=? WHERE control_task_id=? AND status='RUNNING' AND revision=?",
+                revision,artifactId,attempt.taskId(),task.view().revision());
             if(updated!=1) throw Failure.conflict("Task revision changed");
-            event(attempt.taskId(),3,"TaskCompleted");
+            event(attempt.taskId(),revision,"TaskCompleted");
             if(!graphs.childCompleted(attempt.taskId(),completion.result()))
                 db.update("INSERT INTO cp_inbox(delivery_id,control_task_id,artifact_id) VALUES (?,?,?)",id(),attempt.taskId(),artifactId);
-            return new CompletionReceipt(attempt.taskId(),attemptId,3,false);
+            return new CompletionReceipt(attempt.taskId(),attemptId,revision,false);
         });
     }
 

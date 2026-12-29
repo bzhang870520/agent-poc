@@ -4,6 +4,7 @@ import com.jayway.jsonpath.JsonPath;
 import com.sun.net.httpserver.HttpServer;
 import io.agentpoc.a2a.A2AWorkerClient;
 import io.agentpoc.a2a.A2AWorkerClient.RegisteredPeer;
+import io.agentpoc.a2a.A2ADispatchService.*;
 import io.agentpoc.domain.Contracts.*;
 import io.agentpoc.graph.GraphService;
 import io.agentpoc.intelligence.*;
@@ -30,6 +31,7 @@ import java.net.http.*;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Set;
+import java.util.Optional;
 import java.util.concurrent.*;
 import static org.assertj.core.api.Assertions.assertThat;
 
@@ -201,7 +203,8 @@ class ControlPlaneIntegrationTest {
         final AtomicInteger sends=new AtomicInteger(),gets=new AtomicInteger();
         volatile String advertisedSkill;
         volatile String advertisedProtocol="1.0";
-        volatile boolean wrongContext;
+        volatile boolean wrongContext,dropSend,dropGet,stayWorking,failed;
+        volatile String sentId;
         Peer(boolean taskResponse)throws Exception{
             this.taskResponse=taskResponse;
             cap=taskResponse?GraphService.ANALYZE:GraphService.VALIDATE;skill=GraphService.skill(cap);agent=GraphService.peer(cap);
@@ -222,9 +225,11 @@ class ControlPlaneIntegrationTest {
                 assertThat(x.getRequestMethod()).isEqualTo("POST");
                 assertThat(x.getRequestHeaders().getFirst("A2A-Version")).isEqualTo("1.0");
                 assertThat(input.path("message").path("role").asText()).isEqualTo("ROLE_USER");
-                assertThat(input.path("message").path("messageId").asText()).isNotBlank();
+                sentId=input.path("message").path("messageId").asText();
+                assertThat(sentId).isNotBlank();
                 String prepared=input.path("message").path("parts").get(0).path("text").asText();
                 assertThat(prepared).isEqualTo("prepared:artifact://sample@v1");
+                if(dropSend){x.sendResponseHeaders(503,-1);x.close();return;}
                 if(taskResponse) respond(x,Map.of("task",Map.of("id","peer-task-1","contextId","peer-context-1",
                        "status",Map.of("state","TASK_STATE_WORKING"))));
                 else respond(x,Map.of("message",Map.of("messageId","peer-message-1","contextId","peer-context-1","role","ROLE_AGENT",
@@ -232,7 +237,8 @@ class ControlPlaneIntegrationTest {
             });
             server.createContext("/tasks/peer-task-1",x->{
                 gets.incrementAndGet();assertThat(x.getRequestMethod()).isEqualTo("GET");
-                respond(x,Map.of("id","peer-task-1","contextId",wrongContext?"wrong":"peer-context-1","status",Map.of("state","TASK_STATE_COMPLETED"),
+                if(dropGet){x.sendResponseHeaders(503,-1);x.close();return;}
+                respond(x,Map.of("id","peer-task-1","contextId",wrongContext?"wrong":"peer-context-1","status",Map.of("state",stayWorking?"TASK_STATE_WORKING":failed?"TASK_STATE_FAILED":"TASK_STATE_COMPLETED"),
                         "artifacts",List.of(Map.of("artifactId","remote-artifact-1","parts",List.of(Map.of("text","analyzed:prepared:artifact://sample@v1"))))));
             });
             server.start();
@@ -267,7 +273,7 @@ class ControlPlaneIntegrationTest {
         Lease validation=left.capabilityId().equals(GraphService.VALIDATE)?left:right;
         assertThat(analysis.graphWork().inputs().getFirst().artifactId()).isEqualTo(validation.graphWork().inputs().getFirst().artifactId());
         assertThat(analysis.graphWork().inputs().getFirst().version()).isEqualTo(1);
-        var client=new A2AWorkerClient(json);
+        var client=new A2AWorkerClient(json,URI.create("http://127.0.0.1:"+port),WORKER);
         try(var a=new Peer(true);var b=new Peer(false)){
             a.advertisedSkill="unknown";
             org.junit.jupiter.api.Assertions.assertThrows(IOException.class,()->client.execute(analysis,a.registration()));
@@ -328,15 +334,15 @@ class ControlPlaneIntegrationTest {
         var l=claim();var r=claim();
         Lease analysis=l.capabilityId().equals(GraphService.ANALYZE)?l:r;
         Lease validation=l.capabilityId().equals(GraphService.VALIDATE)?l:r;
-        var client=new A2AWorkerClient(json);
-        try(var invalid=new Peer(true)){
-            invalid.wrongContext=true;
-            org.junit.jupiter.api.Assertions.assertThrows(IOException.class,()->client.execute(analysis,invalid.registration()));
-            assertThat(count("cp_a2a_interaction")).isZero();
-        }
-        // Independent healthy endpoint fixture, not a production retry of an unknown outcome.
+        var client=new A2AWorkerClient(json,URI.create("http://127.0.0.1:"+port),WORKER);
+        // Wrong-context response cannot overwrite known remote identity; retry same peer via GetTask.
         try(var a=new Peer(true);var b=new Peer(false);var pool=Executors.newFixedThreadPool(2)){
+            a.wrongContext=true;
+            org.junit.jupiter.api.Assertions.assertThrows(IOException.class,()->client.execute(analysis,a.registration()));
+            assertThat(count("cp_a2a_interaction")).isZero();
+            a.wrongContext=false;
             Completion ar=client.execute(analysis,a.registration()),br=client.execute(validation,b.registration());
+            assertThat(a.sends).hasValue(1);assertThat(a.gets).hasValue(2);
             var go=new CountDownLatch(1);
             var aDone=pool.submit(()->{go.await();return finish(analysis,ar);});
             var bDone=pool.submit(()->{go.await();return finish(validation,br);});
@@ -350,6 +356,104 @@ class ControlPlaneIntegrationTest {
         assertThat(request("POST","/v1/worker-leases:acquire?profile=graph-v1",WORKER,null).status()).isEqualTo(204);
         assertThat(finish(join,local(join)).status()).isEqualTo(200);
         assertThat(count("cp_inbox")).isEqualTo(1);
+    }
+
+    private Lease analysisLease(String key)throws Exception{
+        var g=graph(key);assertThat(g.status()).isEqualTo(201);
+        var prep=claim();assertThat(finish(prep,local(prep)).status()).isEqualTo(200);
+        var a=claim();var b=claim();return GraphService.ANALYZE.equals(a.capabilityId())?a:b;
+    }
+    @Test void unknownSendNeverReissuesPermitOrAcceptsUnobservedCompletion()throws Exception{
+        Lease a=analysisLease("m7-unknown");
+        var client=new A2AWorkerClient(json,URI.create("http://127.0.0.1:"+port),WORKER);
+        try(var peer=new Peer(true);var other=new Peer(true)){
+            peer.dropSend=true;
+            org.junit.jupiter.api.Assertions.assertThrows(IOException.class,()->client.advance(a,peer.registration()));
+            assertThat(peer.sends).hasValue(1);
+            String path="/v1/executions/"+a.attemptId()+"/a2a";
+            var state=request("GET",path+"?leaseEpoch=1",WORKER,null);
+            assertThat(state.field("$.state")).isEqualTo("UNKNOWN");
+            assertThat(state.field("$.messageId")).isEqualTo(peer.sentId);
+            assertThat(state.field("$.sendAllowed")).isEqualTo("false");
+            assertThat(client.advance(a,peer.registration())).isEmpty();
+            org.junit.jupiter.api.Assertions.assertThrows(IOException.class,()->client.advance(a,other.registration()));
+            assertThat(peer.sends).hasValue(1);assertThat(other.sends).hasValue(0);
+            var forged=new Completion("a2a-"+peer.sentId,1,1,GraphService.expected(a.capabilityId(),a.inputArtifactRef(),a.graphWork()),
+                new A2AReceipt(peer.agent,peer.endpoint,peer.skill,state.field("$.cardDigest"),peer.sentId,"fake","fake","TASK"));
+            assertThat(finish(a,forged).status()).isEqualTo(409);
+            assertThat(count("cp_a2a_interaction")).isZero();
+            assertThat(count("cp_a2a_observation")).isEqualTo(1);
+            assertThat(count("cp_inbox")).isZero();
+            db.update("UPDATE cp_attempt SET expires_at=clock_timestamp()-interval '1 second' WHERE attempt_id=?",a.attemptId());
+            org.junit.jupiter.api.Assertions.assertThrows(IOException.class,()->client.recover(a));
+            assertThat(peer.sends).hasValue(1);
+        }
+    }
+    @Test void knownTaskRecoversAfterGetFailureAndLeaseExpiryWithoutResend()throws Exception{
+        Lease a=analysisLease("m7-known");
+        var client=new A2AWorkerClient(json,URI.create("http://127.0.0.1:"+port),WORKER);
+        try(var peer=new Peer(true)){
+            peer.dropGet=true;
+            org.junit.jupiter.api.Assertions.assertThrows(IOException.class,()->client.advance(a,peer.registration()));
+            assertThat(peer.sends).hasValue(1);assertThat(peer.gets).hasValue(1);
+            String path="/v1/executions/"+a.attemptId()+"/a2a";
+            var state=request("GET",path+"?leaseEpoch=1",WORKER,null);
+            assertThat(state.field("$.state")).isEqualTo("KNOWN");
+            assertThat(state.field("$.remoteTaskId")).isEqualTo("peer-task-1");
+            assertThat(state.field("$.messageId")).isEqualTo(peer.sentId);
+            db.update("UPDATE cp_attempt SET expires_at=clock_timestamp()-interval '1 second' WHERE attempt_id=?",a.attemptId());
+            Lease recovered=client.recover(a);
+            assertThat(recovered.controlTaskId()).isEqualTo(a.controlTaskId());assertThat(recovered.leaseEpoch()).isEqualTo(2);
+            assertThat(recovered.attemptId()).isNotEqualTo(a.attemptId());
+            assertThat(client.recover(a)).isEqualTo(recovered);
+            assertThat(request("GET",path+"?leaseEpoch=1",WORKER,null).status()).isEqualTo(409);
+            peer.dropGet=false;peer.stayWorking=true;
+            assertThat(client.advance(recovered,peer.registration())).isEmpty();
+            assertThat(count("cp_inbox")).isZero();
+            peer.stayWorking=false;
+            var done=client.execute(recovered,peer.registration());
+            assertThat(done.a2aReceipt().messageId()).isEqualTo(peer.sentId);
+            assertThat(peer.sends).hasValue(1);assertThat(peer.gets).hasValue(3);
+            var newClient=new A2AWorkerClient(json,URI.create("http://127.0.0.1:"+port),WORKER);
+            assertThat(newClient.execute(recovered,peer.registration())).isEqualTo(done);
+            assertThat(peer.gets).hasValue(3);
+            assertThat(finish(a,new Completion(done.eventId(),1,1,done.result(),done.a2aReceipt())).status()).isEqualTo(409);
+            assertThat(finish(recovered,done).field("$.taskRevision")).isEqualTo("4");
+            assertThat(finish(recovered,done).field("$.replayed")).isEqualTo("true");
+            assertThat(count("cp_a2a_interaction")).isEqualTo(1);
+        }
+    }
+    @Test void concurrentBeginPermitsOnlyOneSendAndTerminalFailureBlocksClosure()throws Exception{
+        Lease a=analysisLease("m7-race");
+        try(var peer=new Peer(true);var pool=Executors.newFixedThreadPool(4)){
+            peer.failed=true;
+            var go=new CountDownLatch(1);
+            var jobs=new ArrayList<Future<Optional<Completion>>>();
+            for(int i=0;i<4;i++)jobs.add(pool.submit(()->{
+                go.await();
+                return new A2AWorkerClient(json,URI.create("http://127.0.0.1:"+port),WORKER).advance(a,peer.registration());
+            }));
+            go.countDown();
+            for(var job:jobs)assertThat(job.get(30,TimeUnit.SECONDS)).isEmpty();
+            assertThat(peer.sends).hasValue(1);
+            var state=request("GET","/v1/executions/"+a.attemptId()+"/a2a?leaseEpoch=1",WORKER,null);
+            assertThat(state.field("$.state")).isEqualTo("BLOCKED");
+            assertThat(state.field("$.remoteState")).isEqualTo("TASK_STATE_FAILED");
+            assertThat(count("cp_a2a_interaction")).isZero();assertThat(count("cp_inbox")).isZero();
+        }
+    }
+
+    @Test void legacyAttemptAndUnauthorizedCallerCannotObtainSendPermit()throws Exception{
+        Lease a=analysisLease("m7-legacy");
+        try(var peer=new Peer(true)){
+            var begin=new Begin(1,peer.agent,peer.endpoint,peer.skill,"1.0.0","a".repeat(64));
+            String path="/v1/executions/"+a.attemptId()+"/a2a:begin";
+            assertThat(request("POST",path,CALLER,json.writeValueAsString(begin)).status()).isEqualTo(403);
+            db.update("UPDATE cp_attempt SET a2a_journal_enabled=false WHERE attempt_id=?",a.attemptId());
+            assertThat(request("POST",path,WORKER,json.writeValueAsString(begin)).status()).isEqualTo(409);
+            assertThat(count("cp_a2a_dispatch")).isZero();
+            assertThat(peer.sends).hasValue(0);
+        }
     }
 
     private Resp propose(String goal,String seed,List<Map<String,Object>> evidence,String token)throws Exception{
@@ -382,7 +486,7 @@ class ControlPlaneIntegrationTest {
         var left=claim();var right=claim();
         Lease analyze=left.capabilityId().equals(GraphService.ANALYZE)?left:right;
         Lease validate=left.capabilityId().equals(GraphService.VALIDATE)?left:right;
-        var client=new A2AWorkerClient(json);
+        var client=new A2AWorkerClient(json,URI.create("http://127.0.0.1:"+port),WORKER);
         try(var a=new Peer(true);var b=new Peer(false)){
             assertThat(finish(analyze,client.execute(analyze,a.registration())).status()).isEqualTo(200);
             assertThat(request("POST","/v1/worker-leases:acquire?profile=graph-v1",WORKER,null).status()).isEqualTo(204);
@@ -463,7 +567,7 @@ class ControlPlaneIntegrationTest {
         assertThat(admitPlan(fresh.field("$.planId"),"fresh",CALLER).status()).isEqualTo(201);
         Lease lease=claim();assertThat(lease.capabilityId()).isEqualTo(GraphService.ANALYZE);
         try(var a=new Peer(true)){
-            var completion=new A2AWorkerClient(json).execute(lease,a.registration());
+            var completion=new A2AWorkerClient(json,URI.create("http://127.0.0.1:"+port),WORKER).execute(lease,a.registration());
             db.update("UPDATE cp_planning_catalog SET enabled=false,revision=revision+1 WHERE action_id='analyze'");
             assertThat(finish(lease,completion).status()).isEqualTo(403);
         }
@@ -544,7 +648,7 @@ class ControlPlaneIntegrationTest {
         String oldAnalyze=db.queryForObject("SELECT control_task_id FROM cp_graph_node WHERE graph_id=? AND node_id='analyze'",String.class,graph);
         db.update("UPDATE cp_planning_catalog SET enabled=false,revision=revision+1 WHERE action_id='analyze'");
         var validation=claim();assertThat(validation.capabilityId()).isEqualTo(GraphService.VALIDATE);
-        try(var b=new Peer(false)){assertThat(finish(validation,new A2AWorkerClient(json).execute(validation,b.registration())).status()).isEqualTo(200);}
+        try(var b=new Peer(false)){assertThat(finish(validation,new A2AWorkerClient(json,URI.create("http://127.0.0.1:"+port),WORKER).execute(validation,b.registration())).status()).isEqualTo(200);}
         String validationArtifact=request("GET","/v1/tasks/"+validation.controlTaskId(),CALLER,null).field("$.artifactId");
         long before=count("cp_task");
         assertThat(replan(graph,1,OTHER).status()).isEqualTo(404);
@@ -608,7 +712,7 @@ class ControlPlaneIntegrationTest {
         assertThat(patched.status()).isEqualTo(201);assertThat(patched.field("$.graph.graphRevision")).isEqualTo("3");
         assertThat(count("cp_graph_revision_history")).isEqualTo(3);assertThat(count("cp_attempt")).isEqualTo(1);
         var lease=claim();assertThat(lease.graphWork().nodeId()).isEqualTo("r3-analyze");
-        try(var a=new Peer(true)){assertThat(finish(lease,new A2AWorkerClient(json).execute(lease,a.registration())).status()).isEqualTo(200);}
+        try(var a=new Peer(true)){assertThat(finish(lease,new A2AWorkerClient(json,URI.create("http://127.0.0.1:"+port),WORKER).execute(lease,a.registration())).status()).isEqualTo(200);}
         assertThat(request("GET","/v1/tasks/"+root,CALLER,null).field("$.revision")).isEqualTo("5");
         assertThat(count("cp_attempt")).isEqualTo(2);assertThat(count("cp_inbox")).isEqualTo(1);
     }

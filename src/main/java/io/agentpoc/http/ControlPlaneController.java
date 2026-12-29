@@ -1,6 +1,8 @@
 package io.agentpoc.http;
 
 import io.agentpoc.domain.Contracts.*;
+import io.agentpoc.a2a.A2ADispatchService;
+import io.agentpoc.a2a.A2ADispatchService.*;
 import io.agentpoc.domain.Failure;
 import io.agentpoc.identity.FixtureIdentity;
 import io.agentpoc.task.TaskService;
@@ -17,7 +19,8 @@ public class ControlPlaneController {
     private final TaskService tasks;
     private final FixtureIdentity identity;
     private final GraphService graphs;
-    public ControlPlaneController(TaskService tasks,FixtureIdentity identity,GraphService graphs){this.tasks=tasks;this.identity=identity;this.graphs=graphs;}
+    private final A2ADispatchService a2a;
+    public ControlPlaneController(TaskService tasks,FixtureIdentity identity,GraphService graphs,A2ADispatchService a2a){this.tasks=tasks;this.identity=identity;this.graphs=graphs;this.a2a=a2a;}
     private Principal caller(String token){return identity.authenticate(token,PrincipalType.AGENT);}
     private Principal worker(String token){return identity.authenticate(token,PrincipalType.WORKER);}
 
@@ -44,6 +47,22 @@ public class ControlPlaneController {
     public ResponseEntity<Lease> acquire(@RequestHeader(value="Authorization",required=false) String auth,
                                          @RequestParam(defaultValue="m1") String profile){
         return tasks.acquire(worker(auth),profile).map(ResponseEntity::ok).orElseGet(()->ResponseEntity.noContent().build());
+    }
+    @GetMapping("/executions/{attemptId}/a2a")
+    public Dispatch remote(@RequestHeader(value="Authorization",required=false) String auth,@PathVariable String attemptId,@RequestParam long leaseEpoch){
+        return a2a.get(worker(auth),attemptId,leaseEpoch);
+    }
+    @PostMapping("/executions/{attemptId}/a2a:begin")
+    public Dispatch beginRemote(@RequestHeader(value="Authorization",required=false) String auth,@PathVariable String attemptId,@RequestBody Begin request){
+        return a2a.begin(worker(auth),attemptId,request);
+    }
+    @PostMapping("/executions/{attemptId}/a2a:observe")
+    public Dispatch observeRemote(@RequestHeader(value="Authorization",required=false) String auth,@PathVariable String attemptId,@RequestBody Observe request){
+        return a2a.observe(worker(auth),attemptId,request);
+    }
+    @PostMapping("/executions/{attemptId}/a2a:recover")
+    public Lease recoverRemote(@RequestHeader(value="Authorization",required=false) String auth,@PathVariable String attemptId,@RequestBody Recover request){
+        return a2a.recover(worker(auth),attemptId,request);
     }
     @PostMapping("/executions/{attemptId}/events")
     public CompletionReceipt complete(@RequestHeader(value="Authorization",required=false) String auth,@PathVariable String attemptId,@RequestBody Completion request){
