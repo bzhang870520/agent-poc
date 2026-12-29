@@ -1,0 +1,54 @@
+name: Agent PoC acceptance
+on:
+  pull_request:
+    branches:
+      - main
+      - 'poc/**'
+  workflow_dispatch:
+
+# Untrusted PR code must never use a write-capable token or account secrets.
+permissions:
+  contents: read
+
+concurrency:
+  group: agent-poc-acceptance-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  acceptance:
+    name: Offline-model acceptance / ${{ matrix.database }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        database: [pg18, pg14-legacy]
+    env:
+      POC_OPENAI_ENABLE_LIVE: 'false'
+      POC_OPENAI_API_KEY: ''
+      OPENAI_API_KEY: ''
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - name: JDK 25
+        uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6
+        with:
+          distribution: temurin
+          java-version: '25'
+      - name: Node 24
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7
+        with:
+          node-version: '24.24.0'
+          package-manager-cache: false
+      - name: Acceptance (synthetic data; no model provider)
+        run: bash scripts/verify-poc.sh "${{ matrix.database }}"
+      - name: Surefire reports
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: surefire-${{ matrix.database }}
+          path: target/surefire-reports/
+          if-no-files-found: warn
+          retention-days: 7
