@@ -6,6 +6,7 @@ import io.agentpoc.domain.Failure;
 import java.nio.charset.StandardCharsets;
 import java.security.MessageDigest;
 import java.util.Map;
+import java.util.HashMap;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.stereotype.Component;
 
@@ -17,18 +18,35 @@ public class FixtureIdentity {
     public FixtureIdentity(@Value("${poc.caller-token}") String caller,
                            @Value("${poc.other-token}") String other,
                            @Value("${poc.worker-token}") String worker,
-                           @Value("${poc.denied-token}") String denied) {
+                           @Value("${poc.denied-token}") String denied,
+                           @Value("${poc.employee-token:}") String employee,
+                           @Value("${poc.approver-token:}") String approver,
+                           @Value("${poc.worker-b-token:}") String workerB) {
         if (caller.isBlank() || other.isBlank() || worker.isBlank() || denied.isBlank()
                 || java.util.Set.of(caller, other, worker, denied).size() != 4) {
             throw new IllegalArgumentException("Distinct, nonempty PoC fixture tokens required");
         }
-        principals = Map.of(caller, new Principal("tenant-01", "agent-01", PrincipalType.AGENT),
+        var configured = new HashMap<>(Map.of(caller, new Principal("tenant-01", "agent-01", PrincipalType.AGENT),
                             other, new Principal("tenant-01", "agent-02", PrincipalType.AGENT),
                             denied, new Principal("tenant-01", "agent-denied", PrincipalType.AGENT),
-                            worker, new Principal("tenant-01", "worker-01", PrincipalType.WORKER));
+                            worker, new Principal("tenant-01", "worker-01", PrincipalType.WORKER)));
+        optional(configured,employee,new Principal("tenant-01","employee-01",PrincipalType.HUMAN));
+        optional(configured,approver,new Principal("tenant-01","approver-01",PrincipalType.HUMAN));
+        optional(configured,workerB,new Principal("tenant-01","worker-02",PrincipalType.WORKER));
+        principals=Map.copyOf(configured);
+    }
+
+    private static void optional(Map<String,Principal> map,String token,Principal principal){
+        if(token.isBlank())return;
+        if(map.putIfAbsent(token,principal)!=null)throw new IllegalArgumentException("Distinct fixture tokens required");
     }
 
     public Principal authenticate(String authorization, PrincipalType expectedType) {
+        Principal found=authenticate(authorization);
+        if(found.type()!=expectedType)throw Failure.forbidden();
+        return found;
+    }
+    public Principal authenticate(String authorization) {
         if (authorization == null || !authorization.startsWith("Bearer ")) {
             throw new Failure(401, "UNAUTHENTICATED", "Bearer authentication required");
         }
@@ -37,7 +55,6 @@ public class FixtureIdentity {
                 .filter(entry -> MessageDigest.isEqual(candidate, entry.getKey().getBytes(StandardCharsets.UTF_8)))
                 .map(Map.Entry::getValue).findFirst()
                 .orElseThrow(() -> new Failure(401, "UNAUTHENTICATED", "Invalid credentials"));
-        if (found.type() != expectedType) throw Failure.forbidden();
         return found;
     }
 }

@@ -13,6 +13,7 @@ import org.springframework.jdbc.core.JdbcTemplate;
 import java.net.URI;
 import java.net.http.*;
 import java.time.Duration;
+import java.time.Instant;
 
 import static org.assertj.core.api.Assertions.assertThat;
 
@@ -30,7 +31,9 @@ class PersistedReplayRestartTest {
             "--spring.datasource.username=postgres", "--spring.datasource.password=",
             "--poc.caller-token=" + CALLER,
             "--poc.other-token=restart-fixture-other",
-            "--poc.worker-token=" + WORKER, "--poc.denied-token=restart-fixture-denied");
+            "--poc.worker-token=" + WORKER, "--poc.denied-token=restart-fixture-denied",
+            "--poc.employee-token=restart-fixture-employee","--poc.approver-token=restart-fixture-approver",
+            "--poc.worker-b-token=restart-fixture-worker-b");
     }
 
     record Response(int code, String body) {
@@ -135,6 +138,51 @@ class PersistedReplayRestartTest {
                 assertThat(db.queryForObject("SELECT count(*) FROM cp_a2a_interaction",Long.class)).isEqualTo(2);
                 assertThat(db.queryForObject("SELECT count(*) FROM cp_inbox",Long.class)).isEqualTo(1);
                 assertThat(request(restarted,"GET","/v1/tasks/"+root,CALLER,null).field("$.status")).isEqualTo("COMPLETED");
+            }
+        }
+    }
+
+    private Response post(ConfigurableApplicationContext ctx,String path,String token,Object body)throws Exception{
+        return request(ctx,"POST",path,token,body==null?null:ctx.getBean(ObjectMapper.class).writeValueAsString(body));
+    }
+    @Test void targetCommitAndUnknownOutcomeSurviveControlPlaneRestart()throws Exception{
+        try(var pg=EmbeddedPostgres.builder().start()){
+            String task,action,approval,attempt;
+            try(var first=start(pg)){
+                var delegation=post(first,"/v1/delegations","restart-fixture-employee",Map.of("delegateId","agent-01",
+                    "targetRef","fixture-record","actionType","UPDATE","validUntil",Instant.now().plusSeconds(600).toString(),"canRedelegate",false));
+                assertThat(delegation.code()).isEqualTo(201);
+                var submit=post(first,"/v1/governed-tasks",CALLER,Map.of("submissionKey","restart-governed","executionMode","ON_BEHALF_OF",
+                    "delegationId",delegation.field("$.delegationId"),"targetRef","fixture-record","expectedVersion",1,"payload","restart proof"));
+                assertThat(submit.code()).isEqualTo(201);
+                task=submit.field("$.action.taskId");action=submit.field("$.action.actionId");approval=submit.field("$.action.approvalId");
+                assertThat(post(first,"/v1/approvals/"+approval+":decide","restart-fixture-approver",
+                    Map.of("decision","APPROVED","payloadHash",submit.field("$.action.payloadHash"))).code()).isEqualTo(200);
+                var lease=post(first,"/v1/worker-leases:acquire?profile=governed-v1",WORKER,null);
+                assertThat(lease.code()).isEqualTo(200);attempt=lease.field("$.attemptId");
+                var unknown=post(first,"/v1/governed-executions/"+attempt+":apply",WORKER,Map.of("leaseEpoch",1,"simulateLostReceipt",true));
+                assertThat(unknown.code()).isEqualTo(202);assertThat(unknown.field("$.taskStatus")).isEqualTo("RECONCILING");
+                var db=first.getBean(JdbcTemplate.class);
+                assertThat(db.queryForObject("SELECT version FROM fixture_target",Long.class)).isEqualTo(2);
+                assertThat(db.queryForObject("SELECT count(*) FROM fixture_target_receipt",Long.class)).isEqualTo(1);
+                assertThat(db.queryForObject("SELECT count(*) FROM cp_inbox",Long.class)).isZero();
+                db.update("UPDATE cp_attempt SET expires_at=clock_timestamp()-interval '1 second' WHERE attempt_id=?",attempt);
+            }
+            try(var restarted=start(pg)){
+                var state=request(restarted,"GET","/v1/governed-tasks/"+task,CALLER,null);
+                assertThat(state.field("$.taskStatus")).isEqualTo("RECONCILING");
+                assertThat(state.field("$.actionId")).isEqualTo(action);
+                assertThat(post(restarted,"/v1/governed-executions/"+attempt+":apply",WORKER,Map.of("leaseEpoch",1)).code()).isEqualTo(409);
+                var reconciled=post(restarted,"/v1/governed-tasks/"+task+":reconcile",CALLER,null);
+                assertThat(reconciled.field("$.taskStatus")).isEqualTo("COMPLETED");
+                assertThat(post(restarted,"/v1/governed-tasks/"+task+":reconcile",CALLER,null).field("$.targetReceiptId"))
+                    .isEqualTo(reconciled.field("$.targetReceiptId"));
+                var db=restarted.getBean(JdbcTemplate.class);
+                assertThat(db.queryForObject("SELECT version FROM fixture_target",Long.class)).isEqualTo(2);
+                assertThat(db.queryForObject("SELECT contents FROM fixture_target",String.class)).isEqualTo("restart proof");
+                assertThat(db.queryForObject("SELECT count(*) FROM fixture_target_receipt",Long.class)).isEqualTo(1);
+                assertThat(db.queryForObject("SELECT count(*) FROM cp_approval",Long.class)).isEqualTo(1);
+                assertThat(db.queryForObject("SELECT count(*) FROM cp_inbox",Long.class)).isEqualTo(1);
             }
         }
     }
