@@ -1,6 +1,6 @@
 # 01｜Identity & Assignment 评审草案
 
-状态：Proposal（待评审），对应 [控制面 v0.1](control-plane-v0.1.md) 第 2、3 节。本次只定义身份、归属和生命周期边界；授权规则与 Capability 解析在后续模块评审。
+状态：核心原则已确认（2026-12-29），接口候选与验收待细化，对应 [控制面 v0.1](control-plane-v0.1.md) 第 2、3 节。本次只定义身份、归属和生命周期边界；授权规则与 Capability 解析在后续模块评审。
 
 ## ADR-01：Agent Definition、身份、组织归属、执行实例分离
 
@@ -45,7 +45,7 @@ AgentIdentity 是类型为 AGENT 的 Principal 的扩展；两者通过稳定的
 
 推荐数据模型不强制一人一 Agent；产品第一版仍可配置“一位员工一个默认 Employee Agent”。组织 Agent 可独立归属于部门/项目；员工私有 Session / Memory 不因为组织 Assignment 而自动共享。已有多个有效 Assignment 时，不能按多个岗位权限取并集；调用方必须明确或由可信配置确定本次身份上下文，并由 PDP 判定。
 
-## 04组候选接口
+## 候选接口
 
 | 接口 | 约束 |
 |---|---|
@@ -97,10 +97,10 @@ Idempotency-Key: assign-01
 
 均为待验证契约；未实现或运行真实测试。
 
-## 待 Naylor 评审的决策
+## 已确认的核心决策（2026-12-29）
 
 1. 企业的 Agent Identity 相比 Employee 是否独立：建议独立，但产品默认使用一人一 Employee Agent。
 2. Assignment 是否仅描述组织归属和代表关系，不直接赋予权限：建议是，实际委派/权限在下一模块判定。
 3. Runtime 实例是否与身份分离：建议是；不同 Worker、Session 或 Workspace 不构成新的业务身份。
 
-决定 1–3 后，再评审 Capability & Registry，不先选业务域。
+上述 1–3 项原则已确认；其余接口仍为草案。下一步评审 Capability & Registry，不先选业务域。
