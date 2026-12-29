@@ -1,6 +1,6 @@
 # agent-poc
 
-Enterprise Agent control-plane proof of concept. 当前实现 M0/M1/M2/M3/M4/M5/M6/M7/M8/M9/M10/M11/M12/M13/M14/M15/M16/M17/M18/M19（独立端到端演示），Java + Spring Boot + PostgreSQL。
+Enterprise Agent control-plane proof of concept. 当前实现 M0/M1/M2/M3/M4/M5/M6/M7/M8/M9/M10/M11/M12/M13/M14/M15/M16/M17/M18/M19/M20（项目研发协同场景），Java + Spring Boot + PostgreSQL。
 
 - [架构总览](docs/control-plane-v0.1.md)
 - [最小 PoC 范围](docs/integration-review-poc-v0.1.md)
@@ -35,6 +35,18 @@ Enterprise Agent control-plane proof of concept. 当前实现 M0/M1/M2/M3/M4/M5/
 
 - [M18 集成验收、数据库版本与 CI](docs/implementation-m18.md)
 - [M19 独立端到端演示（操作说明与证据）](docs/implementation-m19.md)
+- [M20 项目管理 Agent 协同（Capability Registry 研发）](docs/implementation-m20.md)
+
+### 直接运行 M20 合成项目管理场景
+
+```bash
+bash scripts/run-demo.sh project
+```
+
+5 个不同角色 Agent 身份，真实 GOAP 生成项目工作图，4 个初始交付项。
+首轮独立 QA 发现缺陷后追加整改与复测（6 个角色所有的 Control Task）；
+最新版本通过后项目负责人显式关闭。打开输出目录中的 `review.html`，查看实际角色、
+项目图修订、交付物、QA 结果与关闭凭证。角色客户端为确定性 fixture，非真实模型或生产研发系统。
 
 ### 直接运行 M19（无 API Key）
 

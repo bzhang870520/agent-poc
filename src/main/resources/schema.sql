@@ -511,3 +511,87 @@ CREATE TABLE IF NOT EXISTS cp_workspace_stage_gc (
     terminal_at timestamptz NOT NULL,
     reclaimed_at timestamptz NOT NULL DEFAULT clock_timestamp()
 );
+
+-- M20 domain project graph: separate business state and role assignments, existing Task remains execution truth.
+CREATE TABLE IF NOT EXISTS cp_project (
+    project_id text PRIMARY KEY,
+    tenant_id text NOT NULL,
+    manager_id text NOT NULL,
+    submission_key text NOT NULL,
+    goal text NOT NULL CHECK(goal='REGISTRY_DISABLE_GUARD'),
+    graph_revision bigint NOT NULL CHECK(graph_revision BETWEEN 1 AND 3),
+    status text NOT NULL CHECK(status IN ('IN_PROGRESS','READY_FOR_REVIEW','BLOCKED','COMPLETED')),
+    created_at timestamptz NOT NULL DEFAULT clock_timestamp(),
+    UNIQUE(tenant_id,manager_id,submission_key)
+);
+CREATE TABLE IF NOT EXISTS cp_project_assignment (
+    project_id text NOT NULL REFERENCES cp_project(project_id),
+    role text NOT NULL CHECK(role IN ('PROJECT_MANAGER','PRODUCT','ARCHITECT','DEVELOPER','QA')),
+    assignment_id text NOT NULL UNIQUE,
+    principal_id text NOT NULL,
+    PRIMARY KEY(project_id,role),
+    UNIQUE(project_id,principal_id)
+);
+CREATE TABLE IF NOT EXISTS cp_project_work_item (
+    project_id text NOT NULL REFERENCES cp_project(project_id),
+    node_id text NOT NULL,
+    role text NOT NULL,
+    kind text NOT NULL CHECK(kind IN ('REQUIREMENTS','DESIGN','IMPLEMENTATION','TEST')),
+    introduced_revision bigint NOT NULL CHECK(introduced_revision BETWEEN 1 AND 3),
+    task_id text UNIQUE REFERENCES cp_task(control_task_id),
+    draft_variant text,
+    deliverable_json text,
+    deliverable_digest text CHECK(deliverable_digest ~ '^[0-9a-f]{64}$'),
+    published_artifact_id text UNIQUE REFERENCES cp_artifact(artifact_id),
+    published_at timestamptz,
+    PRIMARY KEY(project_id,node_id),
+    FOREIGN KEY(project_id,role) REFERENCES cp_project_assignment(project_id,role),
+    CHECK((task_id IS NULL AND draft_variant IS NULL AND deliverable_json IS NULL AND deliverable_digest IS NULL)
+       OR (task_id IS NOT NULL AND draft_variant IS NOT NULL AND deliverable_json IS NOT NULL AND deliverable_digest IS NOT NULL)),
+    CHECK((published_at IS NULL)=(published_artifact_id IS NULL)),
+    CHECK(published_artifact_id IS NULL OR task_id IS NOT NULL)
+);
+CREATE TABLE IF NOT EXISTS cp_project_edge (
+    project_id text NOT NULL,
+    source_node_id text NOT NULL,
+    target_node_id text NOT NULL,
+    PRIMARY KEY(project_id,source_node_id,target_node_id),
+    FOREIGN KEY(project_id,source_node_id) REFERENCES cp_project_work_item(project_id,node_id),
+    FOREIGN KEY(project_id,target_node_id) REFERENCES cp_project_work_item(project_id,node_id),
+    CHECK(source_node_id<>target_node_id)
+);
+CREATE TABLE IF NOT EXISTS cp_project_revision (
+    project_id text NOT NULL REFERENCES cp_project(project_id),
+    graph_revision bigint NOT NULL CHECK(graph_revision BETWEEN 1 AND 3),
+    reason text NOT NULL CHECK(reason IN ('INITIAL_GOAL','QA_DEFECT')),
+    source_node_id text,
+    source_digest text,
+    planner_kind text NOT NULL,
+    proposal_json text NOT NULL,
+    recorded_at timestamptz NOT NULL DEFAULT clock_timestamp(),
+    PRIMARY KEY(project_id,graph_revision),
+    FOREIGN KEY(project_id,source_node_id) REFERENCES cp_project_work_item(project_id,node_id),
+    CHECK((graph_revision=1 AND source_node_id IS NULL AND source_digest IS NULL)
+       OR (graph_revision>1 AND source_node_id IS NOT NULL AND source_digest IS NOT NULL))
+);
+CREATE TABLE IF NOT EXISTS cp_project_event (
+    project_id text NOT NULL REFERENCES cp_project(project_id),
+    event_seq bigint NOT NULL CHECK(event_seq>0),
+    actor_id text NOT NULL,
+    event_type text NOT NULL CHECK(event_type IN ('PROJECT_CREATED','ROLE_ACCEPTED','DELIVERABLE_PUBLISHED','GRAPH_REVISED','REVIEW_READY','BLOCKED','PROJECT_CLOSED')),
+    node_id text,
+    graph_revision bigint NOT NULL,
+    recorded_at timestamptz NOT NULL DEFAULT clock_timestamp(),
+    PRIMARY KEY(project_id,event_seq),
+    FOREIGN KEY(project_id,node_id) REFERENCES cp_project_work_item(project_id,node_id)
+);
+CREATE TABLE IF NOT EXISTS cp_project_closure (
+    project_id text PRIMARY KEY REFERENCES cp_project(project_id),
+    operation_key text NOT NULL,
+    graph_revision bigint NOT NULL,
+    test_node_id text NOT NULL,
+    test_digest text NOT NULL CHECK(test_digest ~ '^[0-9a-f]{64}$'),
+    manager_id text NOT NULL,
+    recorded_at timestamptz NOT NULL DEFAULT clock_timestamp(),
+    FOREIGN KEY(project_id,test_node_id) REFERENCES cp_project_work_item(project_id,node_id)
+);
