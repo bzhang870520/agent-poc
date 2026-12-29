@@ -11,6 +11,8 @@ import java.net.InetSocketAddress;
 import java.nio.charset.StandardCharsets;
 import java.util.concurrent.atomic.AtomicInteger;
 import io.agentpoc.worker.WorkerGateway.*;
+import io.agentpoc.worker.WorkspaceContract.*;
+import java.nio.file.Files;
 import io.zonky.test.db.postgres.embedded.EmbeddedPostgres;
 import org.junit.jupiter.api.*;
 import org.springframework.beans.factory.annotation.Autowired;
@@ -334,4 +336,133 @@ class WorkerGatewayIntegrationTest {
         }
     }
 
+
+    private static final String OUTPUT="outputs/shared.txt";
+    private String ownerFile(ManagedLease l,String path){return "/v1/workspaces/"+l.binding().workspaceId()+"/files?path="+path;}
+    private String grants(ManagedLease l){return "/v1/workspaces/"+l.binding().workspaceId()+"/write-grants";}
+    private String workspace(Registration r,ManagedLease l){return attemptPath(r,l)+"/workspace";}
+    private GrantRequest grantRequest(ManagedLease l,String path){
+        return new GrantRequest(l.lease().attemptId(),l.lease().leaseEpoch(),l.binding().workspaceRevision(),path);
+    }
+    private Grant grant(ManagedLease l,String path)throws Exception{
+        return read(post(grants(l),CALLER,grantRequest(l,path)),Grant.class);
+    }
+    private Snapshot snapshot(Registration r,ManagedLease l,String worker,String path)throws Exception{
+        return read(call("GET",workspace(r,l)+"/files?leaseEpoch="+l.lease().leaseEpoch()+"&path="+path,worker,null),Snapshot.class);
+    }
+    private static byte[] bytes(String s){return s.getBytes(StandardCharsets.UTF_8);}
+    private static String contents(Snapshot s){return new String(WorkspaceContract.decode(s.contentBase64(),s.artifact().contentDigest()),StandardCharsets.UTF_8);}
+    private static Promote promotion(Grant g,StageRequest s){return new Promote(g.leaseEpoch(),g.grantId(),g.baseRevision(),s.contentDigest());}
+    @Test @Timeout(30) void sharedSnapshotPrivateFileLayersAndConcurrentPromotionUseCompareAndSwap()throws Exception{
+        task(CALLER,"workspace-a");task(CALLER,"workspace-b");
+        var a=register(W1,"workspace-a",DIRECT);var b=register(W2,"workspace-b",PROCESS);
+        var left=acquire(a,W1,"a");var right=acquire(b,W2,"b");
+        assertThat(left.binding().workspaceId()).isEqualTo(right.binding().workspaceId());
+        assertThat(left.binding().sessionId()).isNotEqualTo(right.binding().sessionId());
+        assertThat(left.binding().workspaceRevision()).isEqualTo(1);
+        assertThat(right.binding().workspaceRevision()).isEqualTo(1);
+        var baseA=snapshot(a,left,W1,WorkspaceContract.SEED);var baseB=snapshot(b,right,W2,WorkspaceContract.SEED);
+        assertThat(baseA).isEqualTo(baseB);
+        assertThat(contents(baseA)).isEqualTo("artifact://sample@v1");
+        assertThat(call("GET",ownerFile(left,WorkspaceContract.SEED),OTHER,null).status()).isEqualTo(404);
+        assertThat(post(grants(left),OTHER,grantRequest(left,OUTPUT)).status()).isEqualTo(404);
+        assertThat(post(grants(left),CALLER,grantRequest(left,"inputs/seed.txt")).status()).isEqualTo(400);
+        assertThat(post(grants(left),CALLER,grantRequest(left,"outputs/../escape.txt")).status()).isEqualTo(400);
+        assertThat(post(grants(left),W1,grantRequest(left,OUTPUT)).status()).isEqualTo(403);
+        var ga=grant(left,OUTPUT);var gb=grant(right,OUTPUT);
+        assertThat(grant(left,OUTPUT)).isEqualTo(ga);
+        assertThat(post(grants(left),CALLER,grantRequest(left,"outputs/other.txt")).status()).isEqualTo(409);
+        try(var layerA=new WorkspaceFileLayer(left);var layerB=new WorkspaceFileLayer(right)){
+            var fileA=layerA.materialize(baseA);var fileB=layerB.materialize(baseB);
+            assertThat(fileA).isNotEqualTo(fileB);
+            assertThat(Files.readAllBytes(fileA)).isEqualTo(Files.readAllBytes(fileB));
+            var sa=layerA.stage(ga,bytes("candidate from worker A"));
+            var sb=layerB.stage(gb,bytes("candidate from worker B"));
+            assertThat(layerA.stagedFile(ga)).isEqualTo(bytes("candidate from worker A"));
+            assertThat(layerB.stagedFile(gb)).isEqualTo(bytes("candidate from worker B"));
+            Assertions.assertThrows(IOException.class,()->layerA.stagedFile(gb));
+            assertThat(post(workspace(a,left)+"/stage",W1,new StageRequest(1,gb.grantId(),sb.contentDigest(),sb.contentBase64())).status()).isEqualTo(404);
+            assertThat(post(workspace(a,left)+"/stage",W1,new StageRequest(1,ga.grantId(),"0".repeat(64),sa.contentBase64())).status()).isEqualTo(400);
+            var committedStageA=read(post(workspace(a,left)+"/stage",W1,sa),Stage.class);
+            assertThat(read(post(workspace(a,left)+"/stage",W1,sa),Stage.class)).isEqualTo(committedStageA);
+            assertThat(post(workspace(a,left)+"/stage",W1,new StageRequest(1,ga.grantId(),sb.contentDigest(),sb.contentBase64())).status()).isEqualTo(409);
+            read(post(workspace(b,right)+"/stage",W2,sb),Stage.class);
+            assertThat(call("GET",ownerFile(left,OUTPUT),CALLER,null).status()).isEqualTo(404);
+            assertThat(call("GET",workspace(b,right)+"/files?leaseEpoch=1&path="+OUTPUT,W2,null).status()).isEqualTo(404);
+            assertThat(count("cp_workspace_stage")).isEqualTo(2);
+            assertThat(count("cp_workspace_artifact")).isEqualTo(1);
+            Response ra,rb;
+            try(var pool=Executors.newFixedThreadPool(2)){
+                var gate=new CountDownLatch(1);
+                var fa=pool.submit(()->{gate.await();return post(workspace(a,left)+"/promote",W1,promotion(ga,sa));});
+                var fb=pool.submit(()->{gate.await();return post(workspace(b,right)+"/promote",W2,promotion(gb,sb));});
+                gate.countDown();ra=fa.get(20,TimeUnit.SECONDS);rb=fb.get(20,TimeUnit.SECONDS);
+            }
+            assertThat(List.of(ra.status(),rb.status())).containsExactlyInAnyOrder(200,409);
+            boolean wonA=ra.status()==200;var winner=read(wonA?ra:rb,Promotion.class);
+            var winnerGrant=wonA?ga:gb;var winnerStage=wonA?sa:sb;
+            var loserGrant=wonA?gb:ga;var loserStage=wonA?sb:sa;
+            String winnerRoute=wonA?workspace(a,left):workspace(b,right),loserRoute=wonA?workspace(b,right):workspace(a,left);
+            String winnerToken=wonA?W1:W2,loserToken=wonA?W2:W1;
+            assertThat(winner.artifact().revision()).isEqualTo(2);
+            assertThat(winner.artifact().contentDigest()).isEqualTo(winnerStage.contentDigest());
+            assertThat(read(post(winnerRoute+"/promote",winnerToken,promotion(winnerGrant,winnerStage)),Promotion.class).replayed()).isTrue();
+            assertThat(post(loserRoute+"/promote",loserToken,new Promote(1,loserGrant.grantId(),2,loserStage.contentDigest())).status()).isEqualTo(409);
+            assertThat(post(loserRoute+"/promote",loserToken,promotion(loserGrant,loserStage)).status()).isEqualTo(409);
+            assertThat(count("cp_workspace_artifact")).isEqualTo(2);
+            var v2=read(call("GET",ownerFile(left,OUTPUT),CALLER,null),Snapshot.class);
+            assertThat(v2.artifact()).isEqualTo(winner.artifact());
+            assertThat(contents(v2)).isEqualTo(wonA?"candidate from worker A":"candidate from worker B");
+            // Both current workers remain bound to the older immutable snapshot.
+            assertThat(call("GET",workspace(a,left)+"/files?leaseEpoch=1&path="+OUTPUT,W1,null).status()).isEqualTo(404);
+            assertThat(call("GET",workspace(b,right)+"/files?leaseEpoch=1&path="+OUTPUT,W2,null).status()).isEqualTo(404);
+            assertThat(count("cp_artifact")).isZero();assertThat(count("cp_inbox")).isZero();
+            complete(a,W1,left,new InProcessToolRuntime().execute(left));
+            complete(b,W2,right,new JavaSubprocessRuntime().execute(right));
+            assertThat(post(winnerRoute+"/promote",winnerToken,promotion(winnerGrant,winnerStage)).status()).isEqualTo(409);
+            task(CALLER,"workspace-c");var next=acquire(a,W1,"next");
+            assertThat(next.binding().workspaceId()).isEqualTo(left.binding().workspaceId());
+            assertThat(next.binding().workspaceRevision()).isEqualTo(2);
+            assertThat(snapshot(a,next,W1,OUTPUT)).isEqualTo(v2);
+            var g3=grant(next,OUTPUT);
+            try(var layerC=new WorkspaceFileLayer(next)){
+                assertThat(Files.readString(layerC.materialize(v2))).isEqualTo(contents(v2));
+                var s3=layerC.stage(g3,bytes("next revision"));
+                read(post(workspace(a,next)+"/stage",W1,s3),Stage.class);
+                var v3=read(post(workspace(a,next)+"/promote",W1,promotion(g3,s3)),Promotion.class);
+                assertThat(v3.artifact().revision()).isEqualTo(3);
+                assertThat(v3.artifact().artifactId()).isNotEqualTo(v2.artifact().artifactId());
+            }
+            assertThat(contents(read(call("GET",ownerFile(left,OUTPUT),CALLER,null),Snapshot.class))).isEqualTo("next revision");
+            assertThat(read(call("GET",ownerFile(left,OUTPUT)+"&revision=2",CALLER,null),Snapshot.class)).isEqualTo(v2);
+            assertThat(count("cp_workspace_artifact")).isEqualTo(3);
+            assertThat(count("cp_artifact")).isEqualTo(2);assertThat(count("cp_inbox")).isEqualTo(2);
+            System.out.println("M13 simultaneous CAS: shared seed/v1; independent stages; 1 promotion accepted, 1 conflict; new session reads v2 and promotes v3; v2 preserved.");
+        }
+    }
+    @Test void expiredWriterCannotPromoteAndReclaimDoesNotInheritWriteGrant()throws Exception{
+        task(CALLER,"expired-writer");
+        var a=register(W1,"old-writer",DIRECT);var b=register(W2,"new-writer",PROCESS);
+        var old=acquire(a,W1,"old");var g=grant(old,OUTPUT);
+        StageRequest stage;
+        try(var layer=new WorkspaceFileLayer(old)){stage=layer.stage(g,bytes("old bytes"));read(post(workspace(a,old)+"/stage",W1,stage),Stage.class);}
+        expireLease(old);var next=reclaim(b,W2,"new",old);
+        assertThat(next.binding().sessionId()).isEqualTo(old.binding().sessionId());
+        assertThat(next.binding().workspaceId()).isEqualTo(old.binding().workspaceId());
+        assertThat(next.lease().leaseEpoch()).isEqualTo(2);
+        assertThat(post(workspace(a,old)+"/promote",W1,promotion(g,stage)).status()).isEqualTo(409);
+        assertThat(post(workspace(a,old)+"/stage",W1,stage).status()).isEqualTo(409);
+        assertThat(post(workspace(b,next)+"/promote",W2,new Promote(2,g.grantId(),1,stage.contentDigest())).status()).isEqualTo(404);
+        assertThat(call("GET",ownerFile(old,OUTPUT),CALLER,null).status()).isEqualTo(404);
+        var newGrant=grant(next,OUTPUT);assertThat(newGrant.grantId()).isNotEqualTo(g.grantId());
+        try(var layer=new WorkspaceFileLayer(next)){
+            var newStage=layer.stage(newGrant,bytes("replacement bytes"));
+            assertThat(post(workspace(b,next)+"/promote",W2,promotion(newGrant,newStage)).status()).isEqualTo(404);
+            read(post(workspace(b,next)+"/stage",W2,newStage),Stage.class);
+            assertThat(read(post(workspace(b,next)+"/promote",W2,promotion(newGrant,newStage)),Promotion.class).artifact().revision()).isEqualTo(2);
+        }
+        assertThat(contents(read(call("GET",ownerFile(next,OUTPUT),CALLER,null),Snapshot.class))).isEqualTo("replacement bytes");
+        assertThat(count("cp_workspace_stage")).isEqualTo(2);assertThat(count("cp_workspace_artifact")).isEqualTo(2);
+        assertThat(count("cp_artifact")).isZero();assertThat(count("cp_inbox")).isZero();
+    }
 }

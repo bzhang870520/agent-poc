@@ -415,3 +415,40 @@ ALTER TABLE cp_worker_execution_binding ADD COLUMN IF NOT EXISTS resume_checkpoi
 ALTER TABLE cp_worker_execution_binding DROP CONSTRAINT IF EXISTS cp_worker_execution_binding_checkpoint_mode_check;
 ALTER TABLE cp_worker_execution_binding ADD CONSTRAINT cp_worker_execution_binding_checkpoint_mode_check
  CHECK((recovery_mode='RESUME_COMPATIBLE_CHECKPOINT') = (resume_checkpoint_id IS NOT NULL));
+
+-- M13: workspace-local immutable file versions and explicitly scoped private staging.
+-- cp_artifact remains the Task result, not a workspace file version.
+CREATE TABLE IF NOT EXISTS cp_workspace_write_grant (
+    grant_id text PRIMARY KEY,
+    workspace_id text NOT NULL REFERENCES cp_workspace(workspace_id),
+    session_id text NOT NULL REFERENCES cp_runtime_session(session_id),
+    control_task_id text NOT NULL REFERENCES cp_task(control_task_id),
+    attempt_id text NOT NULL UNIQUE REFERENCES cp_attempt(attempt_id),
+    lease_epoch bigint NOT NULL CHECK(lease_epoch>0),
+    base_revision bigint NOT NULL CHECK(base_revision>0),
+    path text NOT NULL CHECK(path ~ '^outputs/[A-Za-z0-9_-]{1,64}[.]txt$')
+);
+CREATE TABLE IF NOT EXISTS cp_workspace_stage (
+    grant_id text PRIMARY KEY REFERENCES cp_workspace_write_grant(grant_id),
+    content_digest text NOT NULL CHECK(content_digest ~ '^[0-9a-f]{64}$'),
+    content bytea NOT NULL CHECK(octet_length(content) BETWEEN 1 AND 16384)
+);
+CREATE TABLE IF NOT EXISTS cp_workspace_artifact (
+    artifact_id text PRIMARY KEY,
+    workspace_id text NOT NULL REFERENCES cp_workspace(workspace_id),
+    path text NOT NULL,
+    revision bigint NOT NULL CHECK(revision>0),
+    content_digest text NOT NULL CHECK(content_digest ~ '^[0-9a-f]{64}$'),
+    content bytea NOT NULL CHECK(octet_length(content) BETWEEN 1 AND 16384),
+    source_attempt_id text REFERENCES cp_attempt(attempt_id),
+    grant_id text UNIQUE REFERENCES cp_workspace_write_grant(grant_id),
+    UNIQUE(workspace_id,path,revision),
+    UNIQUE(workspace_id,revision),
+    CHECK((revision=1 AND path='inputs/seed.txt' AND grant_id IS NULL AND source_attempt_id IS NULL)
+       OR (revision>1 AND path ~ '^outputs/[A-Za-z0-9_-]{1,64}[.]txt$' AND grant_id IS NOT NULL AND source_attempt_id IS NOT NULL))
+);
+-- Upgrade existing M9-M12 fixture workspaces idempotently.
+INSERT INTO cp_workspace_artifact(artifact_id,workspace_id,path,revision,content_digest,content)
+SELECT workspace_id||':seed',workspace_id,'inputs/seed.txt',1,
+       encode(sha256(convert_to(seed_artifact_ref,'UTF8')),'hex'),convert_to(seed_artifact_ref,'UTF8')
+FROM cp_workspace ON CONFLICT(workspace_id,path,revision) DO NOTHING;

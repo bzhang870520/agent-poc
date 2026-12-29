@@ -6,6 +6,7 @@ import io.agentpoc.graph.GraphService;
 import io.agentpoc.worker.*;
 import io.agentpoc.worker.WorkerGateway.*;
 import io.agentpoc.worker.CheckpointContract.*;
+import io.agentpoc.worker.WorkspaceContract.*;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import io.zonky.test.db.postgres.embedded.EmbeddedPostgres;
 import org.junit.jupiter.api.Test;
@@ -180,8 +181,20 @@ class AgentScopeHarnessIntegrationTest {
             admit(ctx,"native-workspace-change");var reg=register(ctx,"native-a");var original=acquire(ctx,reg);
             var before=new AgentScopeCheckpointRuntime(ctx.getBean(ObjectMapper.class)).checkpoint(original);
             read(ctx,call(ctx,"POST",checkpointPath(original),W3,publish(original,before)),Descriptor.class);
-            var db=ctx.getBean(JdbcTemplate.class);
-            db.update("UPDATE cp_workspace SET revision=revision+1 WHERE workspace_id=?",original.binding().workspaceId());
+            // Actual M13 internal artifact promotion, not a synthetic SQL revision bump.
+            var task=call(ctx,"POST","/v1/tasks",CALLER,new CreateTask("cap.validate-artifact","1.0.0","artifact://sample@v1","workspace-change-writer"));
+            assertThat(task.status()).isEqualTo(201);
+            var writer=read(ctx,call(ctx,"POST",BASE,W1,new Register("workspace-writer",WorkerGateway.DIRECT,WorkerGateway.VERSION)),Registration.class);
+            var writerLease=read(ctx,call(ctx,"POST",BASE+"/"+writer.registrationId()+"/leases:acquire",W1,new Claim("workspace-write")),ManagedLease.class);
+            assertThat(writerLease.binding().workspaceId()).isEqualTo(original.binding().workspaceId());
+            var grant=read(ctx,call(ctx,"POST","/v1/workspaces/"+writerLease.binding().workspaceId()+"/write-grants",CALLER,
+                new GrantRequest(writerLease.lease().attemptId(),1,1,"outputs/context.txt")),Grant.class);
+            String route=BASE+"/"+writer.registrationId()+"/leases/"+writerLease.lease().attemptId()+"/workspace";
+            try(var layer=new WorkspaceFileLayer(writerLease)){
+                var staged=layer.stage(grant,"new resource version".getBytes(java.nio.charset.StandardCharsets.UTF_8));
+                read(ctx,call(ctx,"POST",route+"/stage",W1,staged),Stage.class);
+                assertThat(read(ctx,call(ctx,"POST",route+"/promote",W1,new Promote(1,grant.grantId(),1,staged.contentDigest())),Promotion.class).artifact().revision()).isEqualTo(2);
+            }
             assertThat(call(ctx,"POST",checkpointPath(original),W3,publish(original,before)).status()).isEqualTo(409);
             expire(ctx,reg,original);
             var replacement=reclaim(ctx,register(ctx,"native-b"),original,W3);
