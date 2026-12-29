@@ -49,16 +49,16 @@ public class ControlPlaneController {
         return tasks.acquire(worker(auth),profile).map(ResponseEntity::ok).orElseGet(()->ResponseEntity.noContent().build());
     }
     @GetMapping("/executions/{attemptId}/a2a")
-    public Dispatch remote(@RequestHeader(value="Authorization",required=false) String auth,@PathVariable String attemptId,@RequestParam long leaseEpoch){
-        return a2a.get(worker(auth),attemptId,leaseEpoch);
+    public Dispatch remote(@RequestHeader(value="Authorization",required=false) String auth,@PathVariable String attemptId,@RequestParam long leaseEpoch,@RequestHeader(value="X-Worker-Registration",required=false) String registration){
+        return a2a.get(worker(auth),attemptId,leaseEpoch,registration);
     }
     @PostMapping("/executions/{attemptId}/a2a:begin")
-    public Dispatch beginRemote(@RequestHeader(value="Authorization",required=false) String auth,@PathVariable String attemptId,@RequestBody Begin request){
-        return a2a.begin(worker(auth),attemptId,request);
+    public Dispatch beginRemote(@RequestHeader(value="Authorization",required=false) String auth,@PathVariable String attemptId,@RequestBody Begin request,@RequestHeader(value="X-Worker-Registration",required=false) String registration){
+        return a2a.begin(worker(auth),attemptId,request,registration);
     }
     @PostMapping("/executions/{attemptId}/a2a:observe")
-    public Dispatch observeRemote(@RequestHeader(value="Authorization",required=false) String auth,@PathVariable String attemptId,@RequestBody Observe request){
-        return a2a.observe(worker(auth),attemptId,request);
+    public Dispatch observeRemote(@RequestHeader(value="Authorization",required=false) String auth,@PathVariable String attemptId,@RequestBody Observe request,@RequestHeader(value="X-Worker-Registration",required=false) String registration){
+        return a2a.observe(worker(auth),attemptId,request,registration);
     }
     @PostMapping("/executions/{attemptId}/a2a:recover")
     public Lease recoverRemote(@RequestHeader(value="Authorization",required=false) String auth,@PathVariable String attemptId,@RequestBody Recover request){

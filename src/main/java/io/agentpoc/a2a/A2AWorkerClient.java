@@ -23,12 +23,14 @@ public final class A2AWorkerClient {
     private final ObjectMapper json;
     private final URI control;
     private final String bearer;
+    private final String registration;
     private final HttpClient http=HttpClient.newBuilder().connectTimeout(Duration.ofSeconds(3))
         .followRedirects(HttpClient.Redirect.NEVER).build();
-    public A2AWorkerClient(ObjectMapper json,URI control,String workerToken){
+    public A2AWorkerClient(ObjectMapper json,URI control,String workerToken){this(json,control,workerToken,null);}
+    public A2AWorkerClient(ObjectMapper json,URI control,String workerToken,String registration){
         if(control==null||!LOCAL.matcher(control.toString()).matches()||workerToken==null||workerToken.isBlank())
             throw new IllegalArgumentException("Local control-plane endpoint and fixture worker token required");
-        this.json=json;this.control=control;this.bearer="Bearer "+workerToken;
+        this.json=json;this.control=control;this.bearer="Bearer "+workerToken;this.registration=registration;
     }
     private static void require(boolean condition,String message) throws IOException {if(!condition)throw new IOException(message);}
     private static String value(JsonNode n,String key){return n.path(key).asText("");}
@@ -86,6 +88,7 @@ public final class A2AWorkerClient {
     private HttpResponse<String> controlRequest(Lease lease,String method,String suffix,Object body)throws IOException,InterruptedException{
         var req=HttpRequest.newBuilder(URI.create(control+"/v1/executions/"+lease.attemptId()+suffix)).timeout(Duration.ofSeconds(8))
             .header("Authorization",bearer).header("Content-Type","application/json");
+        if(registration!=null)req.header("X-Worker-Registration",registration);
         req.method(method,body==null?HttpRequest.BodyPublishers.noBody():HttpRequest.BodyPublishers.ofString(json.writeValueAsString(body)));
         return http.send(req.build(),HttpResponse.BodyHandlers.ofString());
     }

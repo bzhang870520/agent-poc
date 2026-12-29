@@ -3,6 +3,7 @@ package io.agentpoc.worker;
 import io.agentpoc.domain.Contracts.*;
 import io.agentpoc.domain.Failure;
 import io.agentpoc.registry.FixtureRegistry;
+import io.agentpoc.graph.GraphService;
 import io.agentpoc.policy.FixturePolicy;
 import io.agentpoc.task.TaskService;
 import org.springframework.jdbc.core.JdbcTemplate;
@@ -17,15 +18,16 @@ import java.util.*;
 @Service
 public class WorkerGateway {
     public static final String WORKER_TYPE="TOOL_EXECUTOR";
-    public static final String DIRECT="IN_PROCESS_TOOL", PROCESS="JAVA_SUBPROCESS", VERSION="1.0.0", PROFILE="read-only-validation@1";
+    public static final String DIRECT="IN_PROCESS_TOOL", PROCESS="JAVA_SUBPROCESS", HARNESS="AGENTSCOPE_HARNESS", REMOTE="A2A_OUTBOUND";
+    public static final String VERSION="1.0.0", HARNESS_VERSION="2.0.5", PROFILE="read-only-validation@1", LOCAL_GRAPH="graph-local@1", REMOTE_GRAPH="graph-a2a@1";
     public record Register(String instanceKey,String runtimeKind,String runtimeVersion) {}
     public record Heartbeat(long sequence) {}
-    public record Claim(String claimKey) {}
+    public record Claim(String claimKey,String runtimeProfile) {public Claim(String claimKey){this(claimKey,null);}}
     public record Reclaim(String claimKey,String previousAttemptId,long expectedLeaseEpoch) {}
     public record LeaseHeartbeat(long leaseEpoch,long sequence) {}
     public record Release(long leaseEpoch) {}
     public record Registration(String registrationId,String workerId,long generation,String instanceKey,String runtimeKind,
-                               String runtimeVersion,long heartbeatSequence,Instant expiresAt,String runtimeProfile,String workerType,boolean live) {}
+                               String runtimeVersion,long heartbeatSequence,Instant expiresAt,String runtimeProfile,String workerType,boolean live,List<String> supportedProfiles) {}
     public record Binding(String bindingId,String registrationId,String sessionId,String workspaceId,String workspaceAccess,
                           String runtimeProfile,String runtimeKind,String runtimeVersion,String workerType,String recoveryMode,String previousAttemptId) {}
     public record ManagedLease(Lease lease,Binding binding,boolean replayed) {}
@@ -38,9 +40,10 @@ public class WorkerGateway {
     private final JdbcTemplate db;
     private final TransactionTemplate tx;
     private final TaskService tasks;
+    private final GraphService graphs;
     private final FixturePolicy policy;
-    public WorkerGateway(JdbcTemplate db,TransactionTemplate tx,TaskService tasks,FixturePolicy policy){
-        this.db=db;this.tx=tx;this.tasks=tasks;this.policy=policy;
+    public WorkerGateway(JdbcTemplate db,TransactionTemplate tx,TaskService tasks,FixturePolicy policy,GraphService graphs){
+        this.db=db;this.tx=tx;this.tasks=tasks;this.policy=policy;this.graphs=graphs;
     }
     private static String id(){return UUID.randomUUID().toString();}
     private static boolean key(String x){return x!=null&&x.matches("[A-Za-z0-9._:-]{1,128}");}
@@ -49,8 +52,14 @@ public class WorkerGateway {
         r.getLong("generation"),r.getString("instance_key"),r.getString("runtime_kind"),r.getString("runtime_version"),
         r.getLong("heartbeat_seq"),instant(r,"expires_at"),r.getBoolean("live"));
     private static String approvedKind(Principal worker){
-        return switch(worker.principalId()){case "worker-01"->DIRECT;case "worker-02"->PROCESS;default->throw Failure.forbidden();};
+        return switch(worker.principalId()){case "worker-01"->DIRECT;case "worker-02"->PROCESS;case "worker-03"->HARNESS;case "worker-04"->REMOTE;default->throw Failure.forbidden();};
     }
+    private static List<String> profiles(String kind){return switch(kind){
+        case DIRECT -> List.of(PROFILE,LOCAL_GRAPH);case PROCESS -> List.of(PROFILE);
+        case HARNESS -> List.of(LOCAL_GRAPH);case REMOTE -> List.of(REMOTE_GRAPH);default -> throw Failure.forbidden();
+    };}
+    private static String workerType(String kind){return switch(kind){case HARNESS,REMOTE -> "GENERAL_AGENT";default -> WORKER_TYPE;};}
+    private static String version(String kind){return HARNESS.equals(kind)?HARNESS_VERSION:VERSION;}
     private void checkWorker(Principal worker){policy.checkExecution(worker,FixtureRegistry.BINDING);approvedKind(worker);}
     private String lockSlot(Principal worker,boolean create){
         checkWorker(worker);
@@ -72,9 +81,9 @@ public class WorkerGateway {
         return r;
     }
     private static Registration view(Reg r){return new Registration(r.id(),r.worker(),r.generation(),r.instance(),r.kind(),r.version(),
-        r.sequence(),r.expiry(),PROFILE,WORKER_TYPE,r.live());}
+        r.sequence(),r.expiry(),profiles(r.kind()).getFirst(),workerType(r.kind()),r.live(),profiles(r.kind()));}
     public Registration register(Principal worker,Register b){
-        if(b==null||!key(b.instanceKey())||b.runtimeKind()==null||!VERSION.equals(b.runtimeVersion()))throw Failure.bad("Invalid fixture runtime registration");
+        if(b==null||!key(b.instanceKey())||b.runtimeKind()==null||!version(b.runtimeKind()).equals(b.runtimeVersion()))throw Failure.bad("Invalid fixture runtime registration");
         checkWorker(worker);
         if(!approvedKind(worker).equals(b.runtimeKind()))throw Failure.forbidden();
         return tx.execute(s->{
@@ -145,32 +154,34 @@ public class WorkerGateway {
         JOIN cp_workspace w USING(workspace_id) WHERE b.attempt_id=?
         """,(r,n)->new Binding(r.getString("binding_id"),r.getString("registration_id"),r.getString("session_id"),
         r.getString("workspace_id"),r.getString("access_mode"),r.getString("runtime_profile"),r.getString("runtime_kind"),
-        r.getString("runtime_version"),WORKER_TYPE,r.getString("recovery_mode"),r.getString("previous_attempt_id")),attempt).getFirst();}
+        r.getString("runtime_version"),workerType(r.getString("runtime_kind")),r.getString("recovery_mode"),r.getString("previous_attempt_id")),attempt).getFirst();}
     private ManagedLease envelope(String attempt,boolean replayed){
         Work w=work(attempt,false);
-        return new ManagedLease(new Lease(w.attempt(),w.task(),w.worker(),w.epoch(),w.expires(),w.capability(),w.version(),w.seed(),null),binding(attempt),replayed);
+        return new ManagedLease(new Lease(w.attempt(),w.task(),w.worker(),w.epoch(),w.expires(),w.capability(),w.version(),w.seed(),graphs.work(w.task())),binding(attempt),replayed);
     }
     private String claimReplay(Reg r,String claim){
         return db.query("SELECT attempt_id FROM cp_worker_execution_binding WHERE registration_id=? AND claim_key=?",
             (rs,n)->rs.getString(1),r.id(),claim).stream().findFirst().orElse(null);
     }
-    private void bind(Reg r,String attempt,String session,String claim,String previous){
+    private void bind(Reg r,String attempt,String session,String claim,String previous,String profile,String recovery){
         db.update("""
             INSERT INTO cp_worker_execution_binding(binding_id,attempt_id,registration_id,session_id,claim_key,previous_attempt_id,
                 runtime_profile,runtime_kind,runtime_version,recovery_mode) VALUES (?,?,?,?,?,?,?,?,?,?)
-            """,id(),attempt,r.id(),session,claim,previous,PROFILE,r.kind(),r.version(),previous==null?"FRESH":"REBUILD_FROM_IMMUTABLE_INPUT");
+            """,id(),attempt,r.id(),session,claim,previous,profile,r.kind(),r.version(),recovery);
     }
     public Optional<ManagedLease> acquire(Principal worker,String registration,Claim claim){
         if(claim==null||!key(claim.claimKey()))throw Failure.bad("Valid claimKey required");
         return tx.execute(s->{
             Reg r=current(worker,registration);
+            String profile=claim.runtimeProfile()==null?profiles(r.kind()).getFirst():claim.runtimeProfile();
+            if(!profiles(r.kind()).contains(profile))throw Failure.forbidden();
             String replay=claimReplay(r,claim.claimKey());
             if(replay!=null){
-                if(binding(replay).previousAttemptId()!=null)throw Failure.conflict("claimKey was used for reclaim");
+                if(binding(replay).previousAttemptId()!=null||!profile.equals(binding(replay).runtimeProfile()))throw Failure.conflict("claimKey was used for another operation or profile");
                 return Optional.of(envelope(replay,true));
             }
             capacity(r);
-            Optional<Lease> leased=tasks.acquireManagedM1(worker);
+            Optional<Lease> leased=PROFILE.equals(profile)?tasks.acquireManagedM1(worker):tasks.acquireManagedGraph(worker,REMOTE_GRAPH.equals(profile));
             if(leased.isEmpty())return Optional.empty();
             Lease l=leased.get();
             var task=db.queryForMap("SELECT caller_principal_id,input_artifact_ref FROM cp_task WHERE control_task_id=?",l.controlTaskId());
@@ -183,7 +194,7 @@ public class WorkerGateway {
             String session=id();
             db.update("INSERT INTO cp_runtime_session(session_id,control_task_id,workspace_id,context_format) VALUES (?,?,?,'fixture-input-v1')",
                 session,l.controlTaskId(),workspace);
-            bind(r,l.attemptId(),session,claim.claimKey(),null);
+            bind(r,l.attemptId(),session,claim.claimKey(),null,profile,"FRESH");
             if(!getReg(r.id(),false).live())throw Failure.conflict("Registration expired during acquisition");
             return Optional.of(envelope(l.attemptId(),false));
         });
@@ -231,10 +242,23 @@ public class WorkerGateway {
                 return envelope(replay,true);
             }
             Work old=work(claim.previousAttemptId(),true);
-            // Only explicitly registered read-only M1 attempts can enter this operation.
             if(!r.tenant().equals(old.tenant()))throw Failure.missing();
-            if(!FixtureRegistry.BINDING.equals(old.bindingRef())||!FixtureRegistry.CAPABILITY.equals(old.capability())||
-                !FixtureRegistry.VERSION.equals(old.version()))throw Failure.forbidden();
+            String profile=binding(old.attempt()).runtimeProfile();
+            if(!profiles(r.kind()).contains(profile)||!FixtureRegistry.VERSION.equals(old.version()))throw Failure.forbidden();
+            String recovery="REBUILD_FROM_IMMUTABLE_INPUT";
+            if(PROFILE.equals(profile)){
+                if(!FixtureRegistry.BINDING.equals(old.bindingRef())||!FixtureRegistry.CAPABILITY.equals(old.capability()))throw Failure.forbidden();
+            }else if(LOCAL_GRAPH.equals(profile)){
+                if(!GraphService.BINDING.equals(old.bindingRef())||!Set.of(GraphService.PREPARE,GraphService.ANALYZE_LOCAL,GraphService.COMBINE).contains(old.capability()))
+                    throw Failure.forbidden();
+                graphs.checkCurrentCapability(old.task());
+            }else if(REMOTE_GRAPH.equals(profile)){
+                if(!GraphService.BINDING.equals(old.bindingRef())||!GraphService.remote(old.capability()))throw Failure.forbidden();
+                var observed=db.query("SELECT state FROM cp_a2a_dispatch WHERE control_task_id=?",(rs,n)->rs.getString(1),old.task());
+                if(observed.isEmpty()||!Set.of("KNOWN","COMPLETED").contains(observed.getFirst()))
+                    throw Failure.conflict("Remote dispatch unknown, blocked, or not journaled; reconcile before reclaim");
+                recovery="REMOTE_OBSERVE_ONLY";
+            }else throw Failure.forbidden();
             Reg oldReg=getReg(old.registration(),true);
             if(old.epoch()!=claim.expectedLeaseEpoch()||!"RUNNING".equals(old.status())||!"RUNNING".equals(old.taskStatus())||
                 (old.live()&&oldReg.live()))throw Failure.conflict("Previous attempt not expired or no longer current");
@@ -246,7 +270,7 @@ public class WorkerGateway {
                 attempt,old.task(),r.worker(),epoch);
             db.update("UPDATE cp_task SET revision=? WHERE control_task_id=?",revision,old.task());
             db.update("INSERT INTO cp_task_event(control_task_id,task_revision,event_type) VALUES (?,?,'WorkerRebound')",old.task(),revision);
-            bind(r,attempt,old.session(),claim.claimKey(),old.attempt());
+            bind(r,attempt,old.session(),claim.claimKey(),old.attempt(),profile,recovery);
             return envelope(attempt,false);
         });
     }

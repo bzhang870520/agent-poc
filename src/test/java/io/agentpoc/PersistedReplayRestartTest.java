@@ -65,7 +65,7 @@ class PersistedReplayRestartTest {
     }
 
     @Test void exactCompletionReplaySurvivesServiceRestartWithExpiredLease() throws Exception {
-        try (EmbeddedPostgres pg = EmbeddedPostgres.builder().start()) {
+        try (EmbeddedPostgres pg = EmbeddedPostgres.builder().setServerConfig("unix_socket_directories","").start()) {
             String taskId, attemptId;
             String completion = """
                 {"eventId":"restart-event","leaseEpoch":1,"producerSequence":1,"result":"validated:artifact://input-01@v1"}
@@ -132,7 +132,7 @@ class PersistedReplayRestartTest {
         return new Completion("event-"+l.attemptId(),l.leaseEpoch(),1,GraphService.expected(l.capabilityId(),l.inputArtifactRef(),l.graphWork()),null);
     }
     @Test void graphJoinAndA2aReceiptSurviveControlPlaneRestart()throws Exception{
-        try(var pg=EmbeddedPostgres.builder().start()){
+        try(var pg=EmbeddedPostgres.builder().setServerConfig("unix_socket_directories","").start()){
             String graph,root;
             Lease one,two;
             Completion firstReceipt,secondReceipt;
@@ -185,7 +185,7 @@ class PersistedReplayRestartTest {
                 "status",Map.of("state",complete.get()?"TASK_STATE_COMPLETED":"TASK_STATE_WORKING"),
                 "artifacts",List.of(Map.of("artifactId","restart-peer-artifact","parts",List.of(Map.of("text","analyzed:prepared:artifact://sample@v1"))))));});
         peer.start();
-        try(var pg=EmbeddedPostgres.builder().start()){
+        try(var pg=EmbeddedPostgres.builder().setServerConfig("unix_socket_directories","").start()){
             Lease remote;String root;
             try(var first=start(pg)){
                 var proposal=post(first,"/v1/plans:propose",CALLER,Map.of("goalId","goal.analysis","inputArtifactRef","artifact://sample@v1"));
@@ -232,7 +232,7 @@ class PersistedReplayRestartTest {
     }
 
     @Test void inboundMessageMappingAndOfflineDeliverySurviveTwoControlPlaneRestarts()throws Exception{
-        try(var pg=EmbeddedPostgres.builder().start()){
+        try(var pg=EmbeddedPostgres.builder().setServerConfig("unix_socket_directories","").start()){
             String protocolTask,context,delivery,control;
             Lease lease;
             String message=new ObjectMapper().writeValueAsString(Map.of("message",Map.of("messageId","m8-restart","role","ROLE_USER",
@@ -276,7 +276,7 @@ class PersistedReplayRestartTest {
 
     @Test void managedWorkerSessionWorkspaceAndReceiptSurviveControlPlaneRestart()throws Exception{
         final String base="/v1/worker-gateway/registrations",workerB="restart-fixture-worker-b";
-        try(var pg=EmbeddedPostgres.builder().start()){
+        try(var pg=EmbeddedPostgres.builder().setServerConfig("unix_socket_directories","").start()){
             Registration a;
             ManagedLease original;
             String control;
@@ -329,7 +329,7 @@ class PersistedReplayRestartTest {
         return request(ctx,"POST",path,token,body==null?null:ctx.getBean(ObjectMapper.class).writeValueAsString(body));
     }
     @Test void targetCommitAndUnknownOutcomeSurviveControlPlaneRestart()throws Exception{
-        try(var pg=EmbeddedPostgres.builder().start()){
+        try(var pg=EmbeddedPostgres.builder().setServerConfig("unix_socket_directories","").start()){
             String task,action,approval,attempt;
             try(var first=start(pg)){
                 var delegation=post(first,"/v1/delegations","restart-fixture-employee",Map.of("delegateId","agent-01",
@@ -371,7 +371,7 @@ class PersistedReplayRestartTest {
     }
 
     @Test void proposalSurvivesRestartAndIsAdmittedOnlyOnce()throws Exception{
-        try(var pg=EmbeddedPostgres.builder().start()){
+        try(var pg=EmbeddedPostgres.builder().setServerConfig("unix_socket_directories","").start()){
             String plan,graph,root;
             try(var first=start(pg)){
                 var p=post(first,"/v1/plans:propose",CALLER,Map.of("goalId","goal.prepared","inputArtifactRef","artifact://sample@v1"));
@@ -398,7 +398,7 @@ class PersistedReplayRestartTest {
     }
 
     @Test void patchedGraphAndRetiredTaskSurviveServerRestart()throws Exception{
-        try(var pg=EmbeddedPostgres.builder().start()){
+        try(var pg=EmbeddedPostgres.builder().setServerConfig("unix_socket_directories","").start()){
             String graph,root,patchPlan,retired;
             try(var first=start(pg)){
                 var proposal=post(first,"/v1/plans:propose",CALLER,Map.of("goalId","goal.analysis","inputArtifactRef","artifact://sample@v1"));

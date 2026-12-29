@@ -3,6 +3,13 @@ package io.agentpoc;
 import com.jayway.jsonpath.JsonPath;
 import io.agentpoc.domain.Contracts.*;
 import io.agentpoc.worker.*;
+import io.agentpoc.a2a.A2AWorkerClient;
+import io.agentpoc.a2a.A2ADispatchService;
+import io.agentpoc.graph.GraphService;
+import com.sun.net.httpserver.HttpServer;
+import java.net.InetSocketAddress;
+import java.nio.charset.StandardCharsets;
+import java.util.concurrent.atomic.AtomicInteger;
 import io.agentpoc.worker.WorkerGateway.*;
 import io.zonky.test.db.postgres.embedded.EmbeddedPostgres;
 import org.junit.jupiter.api.*;
@@ -24,15 +31,15 @@ import static io.agentpoc.worker.WorkerGateway.*;
 
 @SpringBootTest(webEnvironment=SpringBootTest.WebEnvironment.RANDOM_PORT)
 class WorkerGatewayIntegrationTest {
-    static final String W1="m9-worker-a",W2="m9-worker-b",CALLER="m9-agent-a",OTHER="m9-agent-b";
+    static final String W1="m9-worker-a",W2="m9-worker-b",W4="m10-worker-remote",CALLER="m9-agent-a",OTHER="m9-agent-b";
     static final String BASE="/v1/worker-gateway/registrations";
     private static final EmbeddedPostgres PG=startPg();
-    private static EmbeddedPostgres startPg(){try{return EmbeddedPostgres.builder().start();}catch(IOException e){throw new ExceptionInInitializerError(e);}}
+    private static EmbeddedPostgres startPg(){try{return EmbeddedPostgres.builder().setServerConfig("unix_socket_directories","").start();}catch(IOException e){throw new ExceptionInInitializerError(e);}}
     @DynamicPropertySource static void props(DynamicPropertyRegistry r){
         r.add("spring.datasource.url",()->PG.getJdbcUrl("postgres","postgres"));
         r.add("spring.datasource.username",()->"postgres");r.add("spring.datasource.password",()->"");
         r.add("poc.caller-token",()->CALLER);r.add("poc.other-token",()->OTHER);r.add("poc.denied-token",()->"m9-denied");
-        r.add("poc.worker-token",()->W1);r.add("poc.worker-b-token",()->W2);r.add("poc.openai.enabled",()->false);
+        r.add("poc.worker-remote-token",()->W4);r.add("poc.worker-token",()->W1);r.add("poc.worker-b-token",()->W2);r.add("poc.openai.enabled",()->false);
         r.add("poc.worker-gateway.required",()->true);
     }
     @Autowired JdbcTemplate db;@Autowired ObjectMapper json;@LocalServerPort int port;
@@ -223,9 +230,108 @@ class WorkerGatewayIntegrationTest {
         assertThat((Long)db.queryForObject("SELECT count(*) FROM cp_attempt WHERE status='RUNNING'",Long.class)).isEqualTo(1);
         // Legacy graph has its own specialized recovery policy; no generic managed takeover.
         assertThat(post("/v1/task-graphs",CALLER,Map.of("submissionKey","graph","inputArtifactRef","artifact://sample@v1")).status()).isEqualTo(201);
-        var graphAttempt=post("/v1/worker-leases:acquire?profile=graph-v1",W2,null);
-        assertThat(graphAttempt.status()).isEqualTo(200);
-        assertThat(post(path(b)+"/leases:reclaim",W2,new Reclaim("unsafe",graphAttempt.field("$.attemptId"),1)).status()).isEqualTo(404);
+        assertThat(post("/v1/worker-leases:acquire?profile=graph-v1",W2,null).status()).isEqualTo(403);
+        assertThat(post(path(b)+"/leases:acquire",W2,new Claim("unsupported",LOCAL_GRAPH)).status()).isEqualTo(403);
         assertThat(count("cp_worker_execution_binding")).isEqualTo(2);
     }
+    private ManagedLease acquireProfile(Registration r,String token,String key,String profile)throws Exception{
+        return read(post(path(r)+"/leases:acquire",token,new Claim(key,profile)),ManagedLease.class);
+    }
+    private String inboundGraph(String key)throws Exception{
+        var send=post("/message:send",CALLER,Map.of("message",Map.of("messageId",key,"role","ROLE_USER",
+            "parts",List.of(Map.of("text","graph artifact://sample@v1"))),"configuration",Map.of("returnImmediately",true)));
+        assertThat(send.status()).isEqualTo(200);return send.field("$.task.id");
+    }
+    private class Peer implements AutoCloseable{
+        final HttpServer server;final String endpoint;final String capability,agent,skill;final AtomicInteger sends=new AtomicInteger(),gets=new AtomicInteger();
+        volatile boolean failSend,failGet;
+        Peer(String cap,boolean task)throws IOException{
+            capability=cap;agent=GraphService.peer(capability);skill=GraphService.skill(capability);
+            server=HttpServer.create(new InetSocketAddress("127.0.0.1",0),0);endpoint="http://127.0.0.1:"+server.getAddress().getPort();
+            String result=(GraphService.ANALYZE.equals(capability)?"analyzed:":"checked:")+"prepared:artifact://sample@v1";
+            server.createContext("/.well-known/agent-card.json",x->respond(x,Map.of("version","1.0.0",
+                "supportedInterfaces",List.of(Map.of("url",endpoint,"protocolVersion","1.0","protocolBinding","HTTP+JSON")),
+                "skills",List.of(Map.of("id",skill,"inputModes",List.of("text/plain"),"outputModes",List.of("text/plain"))))));
+            server.createContext("/message:send",x->{sends.incrementAndGet();
+                x.getRequestBody().readAllBytes();
+                if(failSend){x.sendResponseHeaders(503,-1);x.close();return;}
+                if(task)respond(x,Map.of("task",Map.of("id","peer-task","contextId","peer-context","status",Map.of("state","TASK_STATE_WORKING"))));
+                else respond(x,Map.of("message",Map.of("messageId","peer-message","role","ROLE_AGENT","contextId","peer-context","parts",List.of(Map.of("text",result)))));
+            });
+            server.createContext("/tasks/peer-task",x->{gets.incrementAndGet();
+                if(failGet){x.sendResponseHeaders(503,-1);x.close();return;}
+                respond(x,Map.of("id","peer-task","contextId","peer-context","status",Map.of("state","TASK_STATE_COMPLETED"),
+                    "artifacts",List.of(Map.of("artifactId","fixture-result","parts",List.of(Map.of("text",result))))));
+            });server.start();
+        }
+        void respond(com.sun.net.httpserver.HttpExchange x,Object body)throws IOException{
+            byte[] bytes=json.writeValueAsBytes(body);x.getResponseHeaders().set("Content-Type","application/json");x.sendResponseHeaders(200,bytes.length);
+            try(var out=x.getResponseBody()){out.write(bytes);}
+        }
+        A2AWorkerClient.RegisteredPeer peer(){return new A2AWorkerClient.RegisteredPeer(agent,URI.create(endpoint),capability,"1.0.0",skill,"1.0.0");}
+        public void close(){server.stop(0);}
+    }
+    private A2AWorkerClient remoteClient(Registration r){return new A2AWorkerClient(json,URI.create("http://127.0.0.1:"+port),W4,r.registrationId());}
+    @Test @Timeout(30) void managedGraphLocalAndRemoteProfilesPreserveKnownRemoteTaskOnRebind()throws Exception{
+        String aid=inboundGraph("managed-graph");
+        var local=register(W1,"local",DIRECT);var remote=register(W4,"remote",REMOTE);
+        assertThat(post(path(remote)+"/leases:acquire",W4,new Claim("no-remote",REMOTE_GRAPH)).status()).isEqualTo(204);
+        var prep=acquireProfile(local,W1,"prep",LOCAL_GRAPH);
+        assertThat(prep.lease().capabilityId()).isEqualTo(GraphService.PREPARE);
+        complete(local,W1,prep,new InProcessToolRuntime().execute(prep));
+        assertThat(post(path(local)+"/leases:acquire",W1,new Claim("no-local",LOCAL_GRAPH)).status()).isEqualTo(204);
+        var first=acquireProfile(remote,W4,"first-remote",REMOTE_GRAPH);
+        try(var peer=new Peer(first.lease().capabilityId(),true)){
+            peer.failGet=true;
+            Assertions.assertThrows(IOException.class,()->remoteClient(remote).advance(first.lease(),peer.peer()));
+            assertThat(peer.sends).hasValue(1);assertThat(peer.gets).hasValue(1);
+            String legacy="/v1/executions/"+first.lease().attemptId()+"/a2a";
+            assertThat(call("GET",legacy+"?leaseEpoch=1",W4,null).status()).isEqualTo(403);
+            assertThat(post(legacy+":recover",W4,new A2ADispatchService.Recover(1)).status()).isEqualTo(403);
+            expireReg(remote);
+            var next=register(W4,"remote-restart",REMOTE);
+            var rebound=reclaim(next,W4,"recover-remote",first);
+            assertThat(rebound.binding().recoveryMode()).isEqualTo("REMOTE_OBSERVE_ONLY");
+            assertThat(rebound.binding().sessionId()).isEqualTo(first.binding().sessionId());
+            assertThat(rebound.binding().workspaceId()).isEqualTo(first.binding().workspaceId());
+            assertThat(rebound.lease().controlTaskId()).isEqualTo(first.lease().controlTaskId());assertThat(rebound.lease().leaseEpoch()).isEqualTo(2);
+            peer.failGet=false;
+            Assertions.assertThrows(IOException.class,()->remoteClient(remote).advance(first.lease(),peer.peer()));
+            Completion c=remoteClient(next).execute(rebound.lease(),peer.peer());
+            assertThat(peer.sends).hasValue(1);assertThat(peer.gets).hasValue(2);
+            complete(next,W4,rebound,c);
+            var sibling=acquireProfile(next,W4,"other-remote",REMOTE_GRAPH);
+            try(var p2=new Peer(sibling.lease().capabilityId(),false)){
+                complete(next,W4,sibling,remoteClient(next).execute(sibling.lease(),p2.peer()));
+                assertThat(p2.sends).hasValue(1);
+            }
+        }
+        var join=acquireProfile(local,W1,"join",LOCAL_GRAPH);
+        assertThat(join.lease().capabilityId()).isEqualTo(GraphService.COMBINE);
+        assertThat(join.binding().workspaceId()).isEqualTo(prep.binding().workspaceId());
+        assertThat(join.binding().sessionId()).isNotEqualTo(prep.binding().sessionId());
+        complete(local,W1,join,new InProcessToolRuntime().execute(join));
+        assertThat(call("GET","/tasks/"+aid,CALLER,null).field("$.status.state")).isEqualTo("TASK_STATE_COMPLETED");
+        assertThat(count("cp_task")).isEqualTo(5);assertThat(count("cp_attempt")).isEqualTo(5);
+        assertThat(count("cp_worker_execution_binding")).isEqualTo(5);assertThat(count("cp_runtime_session")).isEqualTo(4);
+        assertThat(count("cp_workspace")).isEqualTo(1);assertThat(count("cp_a2a_interaction")).isEqualTo(2);assertThat(count("cp_inbox")).isEqualTo(1);
+    }
+
+    @Test void managedUnknownRemoteSendIsNotReclaimedOrRepeated()throws Exception{
+        String aid=inboundGraph("unknown-graph");var local=register(W1,"local",DIRECT);var remote=register(W4,"remote",REMOTE);
+        var prep=acquireProfile(local,W1,"prep",LOCAL_GRAPH);complete(local,W1,prep,new InProcessToolRuntime().execute(prep));
+        var attempt=acquireProfile(remote,W4,"unknown",REMOTE_GRAPH);
+        try(var peer=new Peer(attempt.lease().capabilityId(),true)){
+            peer.failSend=true;
+            Assertions.assertThrows(IOException.class,()->remoteClient(remote).advance(attempt.lease(),peer.peer()));
+            assertThat(peer.sends).hasValue(1);
+            assertThat(remoteClient(remote).advance(attempt.lease(),peer.peer())).isEmpty();assertThat(peer.sends).hasValue(1);
+            expireReg(remote);var next=register(W4,"after-unknown",REMOTE);
+            assertThat(post(path(next)+"/leases:reclaim",W4,new Reclaim("unsafe",attempt.lease().attemptId(),1)).status()).isEqualTo(409);
+            assertThat(count("cp_attempt")).isEqualTo(2);assertThat(count("cp_a2a_interaction")).isZero();
+            assertThat(count("cp_inbox")).isZero();assertThat(peer.sends).hasValue(1);
+            assertThat(call("GET","/tasks/"+aid,CALLER,null).field("$.status.state")).isEqualTo("TASK_STATE_WORKING");
+        }
+    }
+
 }
