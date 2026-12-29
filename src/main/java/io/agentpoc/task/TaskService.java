@@ -3,6 +3,7 @@ package io.agentpoc.task;
 import io.agentpoc.domain.Contracts.*;
 import io.agentpoc.domain.Failure;
 import io.agentpoc.graph.GraphService;
+import io.agentpoc.governance.GovernanceService;
 import tools.jackson.databind.ObjectMapper;
 import io.agentpoc.policy.FixturePolicy;
 import io.agentpoc.registry.FixtureRegistry;
@@ -118,6 +119,7 @@ public class TaskService {
         String binding=switch(profile){
             case "m1" -> FixtureRegistry.BINDING;
             case "graph-v1" -> GraphService.BINDING;
+            case "governed-v1" -> GovernanceService.BINDING;
             default -> throw Failure.bad("Unknown fixture worker profile");
         };
         policy.checkExecution(worker,binding);
@@ -134,17 +136,19 @@ public class TaskService {
             TaskRow task=load(taskId,true);
             if (task.view().status()!=TaskState.ACCEPTED) throw Failure.conflict("Task is not claimable");
             String attemptId=id();
-            // Database clock is the lease source. M1 deliberately supports one attempt; M3 will add rebinding.
+            long epoch=db.queryForObject("SELECT COALESCE(max(lease_epoch),0)+1 FROM cp_attempt WHERE control_task_id=?",Long.class,taskId);
+            long revision=task.view().revision()+1;
+            // Database clock is the lease source; M3 governed rebind explicitly expires the preceding attempt.
             db.update("""
                 INSERT INTO cp_attempt(attempt_id,control_task_id,worker_id,lease_epoch,expires_at,status)
-                VALUES (?,?,?,1,clock_timestamp() + interval '60 seconds','RUNNING')
-                """,attemptId,taskId,worker.principalId());
-            int updated=db.update("UPDATE cp_task SET status='RUNNING',revision=2 WHERE control_task_id=? AND revision=1 AND status='ACCEPTED'",taskId);
+                VALUES (?,?,?,?,clock_timestamp() + interval '60 seconds','RUNNING')
+                """,attemptId,taskId,worker.principalId(),epoch);
+            int updated=db.update("UPDATE cp_task SET status='RUNNING',revision=? WHERE control_task_id=? AND revision=? AND status='ACCEPTED'",revision,taskId,task.view().revision());
             if(updated!=1) throw Failure.conflict("Task revision changed");
             db.update("UPDATE cp_dispatch SET consumed=true WHERE control_task_id=?",taskId);
-            event(taskId,2,"AttemptStarted");
+            event(taskId,revision,"AttemptStarted");
             Instant expiry=db.queryForObject("SELECT expires_at FROM cp_attempt WHERE attempt_id=?",OffsetDateTime.class,attemptId).toInstant();
-            return Optional.of(new Lease(attemptId,taskId,worker.principalId(),1,expiry,task.view().capabilityId(),
+            return Optional.of(new Lease(attemptId,taskId,worker.principalId(),epoch,expiry,task.view().capabilityId(),
                 task.view().capabilityVersion(),task.view().inputArtifactRef(),graphs.work(taskId)));
         });
     }
@@ -153,6 +157,14 @@ public class TaskService {
         if (completion==null || completion.eventId()==null || !KEY.matcher(completion.eventId()).matches()
                 || completion.leaseEpoch()<1 || completion.producerSequence()!=1 || completion.result()==null
                 || completion.result().length()>512) throw Failure.bad("A valid fixture completion envelope is required");
+        var governed=db.query("""
+            SELECT t.tenant_id,a.worker_id FROM cp_attempt a JOIN cp_task t USING(control_task_id)
+            WHERE a.attempt_id=? AND t.binding_ref=?
+            """,(r,n)->List.of(r.getString(1),r.getString(2)),attemptId,GovernanceService.BINDING);
+        if(!governed.isEmpty()){
+            if(!governed.getFirst().equals(List.of(worker.tenantId(),worker.principalId())))throw Failure.missing();
+            throw Failure.forbidden();
+        }
         return tx.execute(s -> {
             AttemptRow attempt=db.query("SELECT * FROM cp_attempt WHERE attempt_id=? FOR UPDATE",ATTEMPT,attemptId)
                     .stream().findFirst().orElseThrow(Failure::missing);

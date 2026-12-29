@@ -106,3 +106,83 @@ CREATE TABLE IF NOT EXISTS cp_a2a_interaction (
     CHECK ((response_kind = 'TASK') = (remote_task_id IS NOT NULL)),
     UNIQUE (tenant_id,remote_agent_id,endpoint,remote_task_id)
 );
+
+-- M3 prototype additive evolution; these ALTERs are not production migration scripts.
+ALTER TABLE cp_task DROP CONSTRAINT IF EXISTS cp_task_status_check;
+ALTER TABLE cp_task ADD CONSTRAINT cp_task_status_check
+  CHECK (status IN ('ACCEPTED','RUNNING','WAITING_APPROVAL','RECONCILING','FAILED','COMPLETED'));
+ALTER TABLE cp_attempt DROP CONSTRAINT IF EXISTS cp_attempt_control_task_id_key;
+ALTER TABLE cp_attempt DROP CONSTRAINT IF EXISTS cp_attempt_status_check;
+ALTER TABLE cp_attempt ADD CONSTRAINT cp_attempt_status_check CHECK (status IN ('RUNNING','SUCCEEDED','EXPIRED','FAILED'));
+CREATE UNIQUE INDEX IF NOT EXISTS cp_attempt_task_epoch ON cp_attempt(control_task_id,lease_epoch);
+CREATE UNIQUE INDEX IF NOT EXISTS cp_attempt_one_running ON cp_attempt(control_task_id) WHERE status='RUNNING';
+
+CREATE TABLE IF NOT EXISTS cp_permission_epoch (
+    tenant_id text PRIMARY KEY,
+    permission_epoch bigint NOT NULL CHECK(permission_epoch > 0)
+);
+INSERT INTO cp_permission_epoch VALUES ('tenant-01',1) ON CONFLICT DO NOTHING;
+CREATE TABLE IF NOT EXISTS cp_delegation (
+    delegation_id text PRIMARY KEY,
+    tenant_id text NOT NULL REFERENCES cp_permission_epoch(tenant_id),
+    issuer_id text NOT NULL,
+    delegate_id text NOT NULL,
+    parent_id text REFERENCES cp_delegation(delegation_id),
+    target_ref text NOT NULL,
+    action_type text NOT NULL,
+    valid_until timestamptz NOT NULL,
+    can_redelegate boolean NOT NULL,
+    revoked boolean NOT NULL DEFAULT false,
+    CHECK (issuer_id<>delegate_id)
+);
+CREATE TABLE IF NOT EXISTS cp_governed_action (
+    action_id text PRIMARY KEY,
+    task_id text NOT NULL UNIQUE REFERENCES cp_task(control_task_id),
+    delegation_id text NOT NULL REFERENCES cp_delegation(delegation_id),
+    represented_subject text NOT NULL,
+    target_ref text NOT NULL,
+    expected_version bigint NOT NULL CHECK(expected_version>0),
+    payload text NOT NULL,
+    payload_hash text NOT NULL,
+    status text NOT NULL CHECK(status IN ('WAITING_APPROVAL','AUTHORIZED','DISPATCHED','OUTCOME_UNKNOWN','CONFIRMED','REJECTED')),
+    dispatched_attempt_id text REFERENCES cp_attempt(attempt_id)
+);
+CREATE TABLE IF NOT EXISTS cp_approval (
+    approval_id text PRIMARY KEY,
+    action_id text NOT NULL UNIQUE REFERENCES cp_governed_action(action_id),
+    decision_owner_id text NOT NULL,
+    decision text NOT NULL CHECK(decision IN ('PENDING','APPROVED','DENIED')),
+    approver_id text,
+    payload_hash text NOT NULL,
+    policy_version text NOT NULL,
+    permission_epoch bigint,
+    expires_at timestamptz NOT NULL,
+    decided_at timestamptz
+);
+CREATE TABLE IF NOT EXISTS cp_governance_audit (
+    audit_id text PRIMARY KEY,
+    tenant_id text NOT NULL,
+    actor_id text NOT NULL,
+    subject_ref text NOT NULL,
+    event_type text NOT NULL,
+    permission_epoch bigint NOT NULL,
+    recorded_at timestamptz NOT NULL DEFAULT clock_timestamp()
+);
+-- Synthetic target and its own idempotency ledger. Target transaction commits independently
+-- from control-plane acknowledgement. This is a fixture in the SAME PostgreSQL instance.
+CREATE TABLE IF NOT EXISTS fixture_target (
+    target_ref text PRIMARY KEY,
+    version bigint NOT NULL CHECK(version>0),
+    contents text NOT NULL
+);
+INSERT INTO fixture_target VALUES ('fixture-record',1,'initial') ON CONFLICT DO NOTHING;
+CREATE TABLE IF NOT EXISTS fixture_target_receipt (
+    action_id text PRIMARY KEY REFERENCES cp_governed_action(action_id),
+    receipt_id text NOT NULL UNIQUE,
+    target_ref text NOT NULL REFERENCES fixture_target(target_ref),
+    payload_hash text NOT NULL,
+    before_version bigint NOT NULL,
+    after_version bigint NOT NULL,
+    applied_attempt_id text NOT NULL REFERENCES cp_attempt(attempt_id),
+    applied_at timestamptz NOT NULL DEFAULT clock_timestamp()
+);

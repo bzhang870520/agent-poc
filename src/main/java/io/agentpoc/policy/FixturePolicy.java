@@ -5,6 +5,7 @@ import io.agentpoc.domain.Contracts.PrincipalType;
 import io.agentpoc.domain.Failure;
 import io.agentpoc.registry.FixtureRegistry;
 import io.agentpoc.graph.GraphService;
+import io.agentpoc.governance.GovernanceService;
 import org.springframework.stereotype.Component;
 
 /** Read-only synthetic policy. A real PDP/PEP and delegation are later milestones. */
@@ -16,7 +17,7 @@ public class FixturePolicy {
         }
     }
     public void checkExecution(Principal worker, String bindingRef) {
-        if (worker.type() != PrincipalType.WORKER || (!FixtureRegistry.BINDING.equals(bindingRef) && !GraphService.BINDING.equals(bindingRef))) {
+        if (worker.type() != PrincipalType.WORKER || (!FixtureRegistry.BINDING.equals(bindingRef) && !GraphService.BINDING.equals(bindingRef) && !GovernanceService.BINDING.equals(bindingRef))) {
             throw Failure.forbidden();
         }
     }
