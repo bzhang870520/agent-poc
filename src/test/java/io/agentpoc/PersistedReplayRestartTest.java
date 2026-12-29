@@ -1,0 +1,87 @@
+package io.agentpoc;
+
+import com.jayway.jsonpath.JsonPath;
+import io.zonky.test.db.postgres.embedded.EmbeddedPostgres;
+import org.junit.jupiter.api.Test;
+import org.springframework.boot.SpringApplication;
+import org.springframework.context.ConfigurableApplicationContext;
+import org.springframework.jdbc.core.JdbcTemplate;
+import java.net.URI;
+import java.net.http.*;
+import java.time.Duration;
+
+import static org.assertj.core.api.Assertions.assertThat;
+
+/** Restart the Spring service while retaining the same separate PostgreSQL test database. */
+class PersistedReplayRestartTest {
+    private static final String CALLER = "restart-fixture-caller";
+    private static final String WORKER = "restart-fixture-worker";
+    private final HttpClient http = HttpClient.newHttpClient();
+
+    private ConfigurableApplicationContext start(EmbeddedPostgres pg) {
+        return SpringApplication.run(ControlPlaneApplication.class,
+            "--server.port=0", "--server.address=127.0.0.1",
+            "--spring.main.banner-mode=off",
+            "--spring.datasource.url=" + pg.getJdbcUrl("postgres","postgres"),
+            "--spring.datasource.username=postgres", "--spring.datasource.password=",
+            "--poc.caller-token=" + CALLER,
+            "--poc.other-token=restart-fixture-other",
+            "--poc.worker-token=" + WORKER, "--poc.denied-token=restart-fixture-denied");
+    }
+
+    record Response(int code, String body) {
+        String field(String path){ return JsonPath.read(body,path).toString(); }
+    }
+    private Response request(ConfigurableApplicationContext ctx, String method, String path,
+                             String token, String body) throws Exception {
+        int port = ctx.getEnvironment().getRequiredProperty("local.server.port", Integer.class);
+        var builder = HttpRequest.newBuilder(URI.create("http://127.0.0.1:" + port + path))
+            .timeout(Duration.ofSeconds(15)).header("Authorization","Bearer " + token);
+        if (body != null) builder.header("Content-Type","application/json");
+        var resp = http.send(builder.method(method, body == null ? HttpRequest.BodyPublishers.noBody()
+            : HttpRequest.BodyPublishers.ofString(body)).build(), HttpResponse.BodyHandlers.ofString());
+        return new Response(resp.statusCode(), resp.body());
+    }
+
+    @Test void exactCompletionReplaySurvivesServiceRestartWithExpiredLease() throws Exception {
+        try (EmbeddedPostgres pg = EmbeddedPostgres.builder().start()) {
+            String taskId, attemptId;
+            String completion = """
+                {"eventId":"restart-event","leaseEpoch":1,"producerSequence":1,"result":"validated:artifact://input-01@v1"}
+                """;
+            try (ConfigurableApplicationContext first = start(pg)) {
+                var submit = request(first,"POST","/v1/tasks",CALLER,"""
+                    {"requestedCapabilityId":"cap.validate-artifact","capabilityVersion":"1.0.0","inputArtifactRef":"artifact://input-01@v1","submissionKey":"restart-01"}
+                    """);
+                assertThat(submit.code()).isEqualTo(201);
+                taskId = submit.field("$.task.controlTaskId");
+                Response lease = request(first,"POST","/v1/worker-leases:acquire",WORKER,null);
+                assertThat(lease.code()).isEqualTo(200);
+                attemptId = lease.field("$.attemptId");
+                // Ignore the worker response body to model committed completion with a lost response.
+                assertThat(request(first,"POST","/v1/executions/" + attemptId + "/events",WORKER,completion).code()).isEqualTo(200);
+                var db = first.getBean(JdbcTemplate.class);
+                assertThat(db.queryForObject("SELECT count(*) FROM cp_runtime_event",Long.class)).isEqualTo(1);
+                db.update("UPDATE cp_attempt SET expires_at=clock_timestamp()-interval '1 second' WHERE attempt_id=?",attemptId);
+            }
+            // New application context/server and connection pool, same dedicated retained DB.
+            try (ConfigurableApplicationContext restarted = start(pg)) {
+                Response replay = request(restarted,"POST","/v1/executions/" + attemptId + "/events",WORKER,completion);
+                assertThat(replay.code()).isEqualTo(200);
+                assertThat(replay.field("$.controlTaskId")).isEqualTo(taskId);
+                assertThat(replay.field("$.taskRevision")).isEqualTo("3");
+                assertThat(replay.field("$.replayed")).isEqualTo("true");
+                assertThat(request(restarted,"POST","/v1/executions/"+attemptId+"/events",WORKER,
+                    completion.replace("restart-event","new-expired-event")).code()).isEqualTo(409);
+                var db = restarted.getBean(JdbcTemplate.class);
+                assertThat(db.queryForObject("SELECT count(*) FROM cp_task",Long.class)).isEqualTo(1);
+                assertThat(db.queryForObject("SELECT count(*) FROM cp_attempt",Long.class)).isEqualTo(1);
+                assertThat(db.queryForObject("SELECT count(*) FROM cp_task_event",Long.class)).isEqualTo(3);
+                assertThat(db.queryForObject("SELECT count(*) FROM cp_runtime_event",Long.class)).isEqualTo(1);
+                assertThat(db.queryForObject("SELECT count(*) FROM cp_artifact",Long.class)).isEqualTo(1);
+                assertThat(db.queryForObject("SELECT count(*) FROM cp_inbox",Long.class)).isEqualTo(1);
+                assertThat(request(restarted,"GET","/v1/tasks/"+taskId,CALLER,null).field("$.status")).isEqualTo("COMPLETED");
+            }
+        }
+    }
+}

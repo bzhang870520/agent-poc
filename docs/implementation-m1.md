@@ -42,6 +42,17 @@ curl -sS -H "Authorization: Bearer $POC_CALLER_TOKEN" http://127.0.0.1:8080/v1/i
 
 TaskGraph 并行 Join 与动态 GraphPatch、实际 A2A transport 与 Card Skill 映射、完整 Authority/Approval/PermissionEpoch、Worker 重绑定/租约续租及未知真实业务副作用对账、事件实时订阅、真实目标系统和生产身份验证均属于后续 M2/M3。M1 中租约过期只拒绝迟到完成，不自动重新调度。当前初始数据库 schema 仅用于专用测试库；不接真实业务或部署公网。
 
-## 当前验证状态
 
-Java 25 已编译通过独立领域类型与 PlannerPort；Python Worker 脚本语法检查通过；OpenAPI YAML 可解析、内部 schema 引用完整（未进行完整规范一致性校验）。完整 Spring Boot 编译与 PostgreSQL HTTP 集成测试正在执行/待确认，不能将预期测试场景视为已通过。
+## 已验证（2026-12-29）
+
+在独立临时工作区使用 Temurin Java 25.0.5.1、Maven 3.9.12、Spring Boot 4.2.0 与实际嵌入式 PostgreSQL 14.25，执行 `mvn -B test` 后增加回执重启用例，再执行 `mvn -B -o test`。**BUILD SUCCESS，5 tests, 0 failures, 0 errors, 0 skipped**。
+
+| 测试 | 验证内容 |
+|---|---|
+| admissionIsDurableAndConcurrentRetriesHaveOneTaskAndOneOutbox | 六个并发同键受理，唯一 Task/dispatch/event；同键异输入冲突，不同主体隔离 |
+| permissionNoMatchAndReadIsolation | 未认证、角色错误、拒绝策略、无匹配能力与跨主体不可见 |
+| workerClaimCompletionReplayAndIndependentInboxAck | 两 Worker Claim 竞争仅一个 Attempt；错误代际、错误产物拒绝；完成回执重放去重；Artifact 和 Inbox 权限隔离；独立 ACK |
+| expiredAttemptCannotAdvanceTask | 过期 Lease 的新事件不推进 Task 或写产物 |
+| exactCompletionReplaySurvivesServiceRestartWithExpiredLease | 关闭 Spring 应用、启动新应用/连接池，保留同一 PostgreSQL 数据库；准确重放已提交事件返回原回执；过期新事件拒绝，Task 版本、Artifact、Inbox 数量不增加 |
+
+Java 25 领域类型、Python fixture 语法和 OpenAPI YAML/引用基本检查亦通过。测试数据库由嵌入式 PostgreSQL 库独立启动、测试后停止；没有连接真实业务数据库。上述重启测试重建 Spring 应用上下文与 HTTP 服务，不是进程/机器崩溃或数据库故障切换；没有测试 PostgreSQL 18、真实外部副作用、TaskGraph/A2A 互操作或生产权限，待后续里程碑验证。
