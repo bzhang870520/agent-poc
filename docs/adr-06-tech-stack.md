@@ -1,8 +1,8 @@
 # ADR-06｜控制面 PoC 技术栈选择
 
-状态：提议，待确认。核对日期：2026-12-29。适用范围仅为控制面与合成 Worker/Agent 测试替身，参考 [最小 PoC 范围](integration-review-poc-v0.1.md)。
+状态：Java + PostgreSQL 路线已确认（2026-12-29）；Go 路线保留为历史比较，具体依赖以实现验证为准。核对日期：2026-12-29。适用范围仅为控制面与合成 Worker/Agent 测试替身，参考 [最小 PoC 范围](integration-review-poc-v0.1.md)。
 
-## 决策建议：Go + PostgreSQL，业务协议按 A2A 1.0 适配
+## 初始比较：Go + PostgreSQL 候选，业务协议按 A2A 1.0 适配
 
 我们正在实现的是确定性的企业 Agent 控制面，而不是 Multi-Agent 推理框架。核心负载是接口、身份权限判定、任务图版本、持久状态机、并发 Worker/Lease、事件和跨协议投递。LLM 调用、Session/Memory、插件组合及 Agent Loop 属于可替换执行面。语言选择应以任务/权限契约可靠性、团队维护与测试成本为主。
 
@@ -59,7 +59,7 @@ tests/integration
 确认 Go + PostgreSQL 后，先在独立实现分支编写 M0/M1 的接口、最小事务存储和单节点测试，不在当前文档 PR 中堆叠代码。保留 TaskGraph 模型，后续 M2 加入真实 A2A binding 与四节点图、M3 验证故障与治理。当前未安装依赖、运行代码、部署服务或合并 main。
 
 
-## Java 等价路线补充（2026-12-29，备选待确认）
+## Java 等价路线补充（2026-12-29，已选择）
 
 若以长期企业平台整合为主要目标，Java 是同样合理、甚至更合适的选项。控制面合同和 P01–P08 不变：
 
@@ -75,3 +75,5 @@ tests/integration
 | 可扩展性 | 首版使用 Java 接口/DI/类型化 Extension Registry；需要外部独立 JAR 插件或模块热替换时再比较 PF4J/OSGi，不把 OSGi 或 Cordis 当作安全隔离边界 |
 
 推荐用 Spring Modulith 的 [结构校验](https://docs.spring.io/spring-modulith/reference/verification.html)或架构测试保护模块 API、阻止循环依赖与直接引用另一模块内部实现。先以确定性策略与假 Worker 实现 P01–P08；不是在控制面直接嵌入 AgentScope 或 Google ADK。Java 路线的主要代价是更多 JVM/框架和 A2A transport 适配复杂度，收益在于强类型领域建模、企业 IAM/事务体系、同生态 Runtime 适配和长期工程维护。两种语言均未跑项目实际压测，取舍是架构判断。
+
+最终决定：Java + PostgreSQL，独立 Worker；Embabel/GOAP 保留为智能平面候选扩展。现阶段先按 [M0/M1](integration-review-poc-v0.1.md) 实现并验证最小控制面，不绑定完整 Harness 或规划框架。
