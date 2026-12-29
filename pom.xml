@@ -11,4 +11,34 @@
     <dependency><groupId>io.zonky.test</groupId><artifactId>embedded-postgres</artifactId><version>2.2.3</version><scope>test</scope></dependency>
   </dependencies>
   <build><plugins><plugin><groupId>org.springframework.boot</groupId><artifactId>spring-boot-maven-plugin</artifactId></plugin></plugins></build>
+  <profiles>
+    <profile>
+      <id>embabel</id>
+      <dependencies>
+        <!-- Only pure planner classes: no AI/provider, MCP, agent auto-configuration transitive stack. -->
+        <dependency><groupId>com.embabel.agent</groupId><artifactId>embabel-agent-api</artifactId><version>1.5.6</version>
+          <exclusions><exclusion><groupId>*</groupId><artifactId>*</artifactId></exclusion></exclusions>
+        </dependency>
+        <dependency><groupId>com.embabel.common</groupId><artifactId>embabel-common-core</artifactId><version>2.0.7</version>
+          <exclusions><exclusion><groupId>*</groupId><artifactId>*</artifactId></exclusion></exclusions>
+        </dependency>
+        <dependency><groupId>com.embabel.common</groupId><artifactId>embabel-common-util</artifactId><version>2.0.7</version>
+          <exclusions><exclusion><groupId>*</groupId><artifactId>*</artifactId></exclusion></exclusions>
+        </dependency>
+        <dependency><groupId>org.jetbrains.kotlin</groupId><artifactId>kotlin-stdlib</artifactId><version>2.2.21</version></dependency>
+        <dependency><groupId>org.jetbrains.kotlin</groupId><artifactId>kotlin-reflect</artifactId><version>2.2.21</version></dependency>
+      </dependencies>
+      <build>
+        <plugins>
+          <plugin>
+            <groupId>org.codehaus.mojo</groupId><artifactId>build-helper-maven-plugin</artifactId><version>3.6.1</version>
+            <executions>
+              <execution><id>embabel-source</id><phase>generate-sources</phase><goals><goal>add-source</goal></goals><configuration><sources><source>src/embabel/java</source></sources></configuration></execution>
+              <execution><id>embabel-tests</id><phase>generate-test-sources</phase><goals><goal>add-test-source</goal></goals><configuration><sources><source>src/embabel-test/java</source></sources></configuration></execution>
+            </executions>
+          </plugin>
+        </plugins>
+      </build>
+    </profile>
+  </profiles>
 </project>

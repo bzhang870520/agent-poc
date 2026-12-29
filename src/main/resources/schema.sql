@@ -222,3 +222,7 @@ CREATE TABLE IF NOT EXISTS cp_plan_node (
     PRIMARY KEY(graph_id,node_id),
     FOREIGN KEY(graph_id,node_id) REFERENCES cp_graph_node(graph_id,node_id)
 );
+
+-- M5 provider and observational metrics are proposal provenance, never execution authority.
+ALTER TABLE cp_plan_proposal ADD COLUMN IF NOT EXISTS planner_kind text NOT NULL DEFAULT 'BOUNDED_GOAP';
+ALTER TABLE cp_plan_proposal ADD COLUMN IF NOT EXISTS planner_metrics_json text;
