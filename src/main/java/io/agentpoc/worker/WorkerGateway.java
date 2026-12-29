@@ -2,6 +2,7 @@ package io.agentpoc.worker;
 
 import io.agentpoc.domain.Contracts.*;
 import io.agentpoc.worker.CheckpointContract.*;
+import io.agentpoc.worker.WorkspaceContract.*;
 import io.agentpoc.domain.Failure;
 import io.agentpoc.registry.FixtureRegistry;
 import io.agentpoc.graph.GraphService;
@@ -44,8 +45,9 @@ public class WorkerGateway {
     private final TaskService tasks;
     private final GraphService graphs;
     private final FixturePolicy policy;
-    public WorkerGateway(JdbcTemplate db,TransactionTemplate tx,TaskService tasks,FixturePolicy policy,GraphService graphs){
-        this.db=db;this.tx=tx;this.tasks=tasks;this.policy=policy;this.graphs=graphs;
+    private final WorkspaceStore workspaces;
+    public WorkerGateway(JdbcTemplate db,TransactionTemplate tx,TaskService tasks,FixturePolicy policy,GraphService graphs,WorkspaceStore workspaces){
+        this.db=db;this.tx=tx;this.tasks=tasks;this.policy=policy;this.graphs=graphs;this.workspaces=workspaces;
     }
     private static String id(){return UUID.randomUUID().toString();}
     private static boolean key(String x){return x!=null&&x.matches("[A-Za-z0-9._:-]{1,128}");}
@@ -194,6 +196,7 @@ public class WorkerGateway {
                 """,id(),r.tenant(),task.get("caller_principal_id"),task.get("input_artifact_ref"));
             String workspace=db.queryForObject("SELECT workspace_id FROM cp_workspace WHERE tenant_id=? AND owner_principal_id=? AND seed_artifact_ref=?",
                 String.class,r.tenant(),task.get("caller_principal_id"),task.get("input_artifact_ref"));
+            workspaces.initialize(workspace);
             String session=id();
             db.update("INSERT INTO cp_runtime_session(session_id,control_task_id,workspace_id,context_format) VALUES (?,?,?,'fixture-input-v1')",
                 session,l.controlTaskId(),workspace);
@@ -305,9 +308,9 @@ public class WorkerGateway {
             &&c.sessionId().equals(b.sessionId())&&c.controlTaskId().equals(l.controlTaskId())&&c.workspaceId().equals(b.workspaceId())
             &&c.workspaceRevision()==revision&&c.inputDigest().equals(CheckpointContract.inputDigest(l));
     }
-    private void requireLiveCheckpointLease(Reg r,Work w){
+    private void requireLiveExecutionLease(Reg r,Work w){
         if(!w.live()||!"RUNNING".equals(w.status())||!"RUNNING".equals(w.taskStatus())||!getReg(r.id(),false).live())
-            throw Failure.conflict("Checkpoint lease expired or closed");
+            throw Failure.conflict("Execution lease expired or closed");
     }
     public Descriptor publishCheckpoint(Principal worker,String registration,String attempt,Publish request){
         if(request==null||request.leaseEpoch()<1||request.workspaceRevision()<1||!CheckpointContract.FORMAT.equals(request.format()))
@@ -317,7 +320,7 @@ public class WorkerGateway {
         catch(IllegalArgumentException e){throw Failure.bad("Invalid checkpoint bytes or digest");}
         return tx.execute(s->{
             Reg r=current(worker,registration);Work w=work(attempt,true);owner(worker,r,w,request.leaseEpoch());
-            requireLiveCheckpointLease(r,w);
+            requireLiveExecutionLease(r,w);
             Binding b=binding(attempt);
             if(!LOCAL_GRAPH.equals(b.runtimeProfile())||!CheckpointContract.supports(r.kind(),r.version(),request.format())
                 ||!GraphService.BINDING.equals(w.bindingRef())||!Set.of(GraphService.PREPARE,GraphService.ANALYZE_LOCAL,GraphService.COMBINE).contains(w.capability()))
@@ -333,7 +336,7 @@ public class WorkerGateway {
                 return existing;
             }
             String checkpoint=id();
-            requireLiveCheckpointLease(r,work(attempt,false));
+            requireLiveExecutionLease(r,work(attempt,false));
             db.update("""
                 INSERT INTO cp_session_checkpoint(checkpoint_id,attempt_id,session_id,control_task_id,workspace_id,workspace_revision,
                   lease_epoch,runtime_kind,runtime_version,format,input_digest,content_digest,content) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)
@@ -344,7 +347,7 @@ public class WorkerGateway {
     }
     public Payload loadCheckpoint(Principal worker,String registration,String attempt,long epoch){
         return tx.execute(s->{
-            Reg r=current(worker,registration);Work w=work(attempt,true);owner(worker,r,w,epoch);requireLiveCheckpointLease(r,w);
+            Reg r=current(worker,registration);Work w=work(attempt,true);owner(worker,r,w,epoch);requireLiveExecutionLease(r,w);
             Binding b=binding(attempt);Descriptor c=b.resumeCheckpoint();
             if(!CheckpointContract.RESUME.equals(b.recoveryMode())||c==null)throw Failure.conflict("No compatible checkpoint selected");
             graphs.checkCurrentCapability(w.task());
@@ -354,6 +357,83 @@ public class WorkerGateway {
             byte[] content=db.queryForObject("SELECT content FROM cp_session_checkpoint WHERE checkpoint_id=?",byte[].class,c.checkpointId());
             if(content==null||!CheckpointContract.digest(content).equals(c.contentDigest()))throw Failure.conflict("Checkpoint integrity failed");
             return new Payload(c,Base64.getEncoder().encodeToString(content));
+        });
+    }
+    // M13 explicit workspace file staging/promotion, separate from native checkpoints and Task completion.
+    private void localWorkspace(Work w,Binding b){
+        if(!"READ_ONLY".equals(b.workspaceAccess())||!FixtureRegistry.VERSION.equals(w.version()))throw Failure.forbidden();
+        if(PROFILE.equals(b.runtimeProfile())){
+            if(!FixtureRegistry.BINDING.equals(w.bindingRef())||!FixtureRegistry.CAPABILITY.equals(w.capability()))throw Failure.forbidden();
+        }else if(LOCAL_GRAPH.equals(b.runtimeProfile())){
+            if(!GraphService.BINDING.equals(w.bindingRef())||!Set.of(GraphService.PREPARE,GraphService.ANALYZE_LOCAL,GraphService.COMBINE).contains(w.capability()))
+                throw Failure.forbidden();
+            graphs.checkCurrentCapability(w.task());
+        }else throw Failure.forbidden();
+    }
+    public Grant grantWorkspace(Principal caller,String workspace,GrantRequest request){
+        policy.checkAdmission(caller);
+        if(request==null||!key(request.attemptId())||request.leaseEpoch()<1||request.baseRevision()<1||!WorkspaceContract.outputPath(request.path()))
+            throw Failure.bad("Valid attempt, revision and bounded outputs/*.txt path required");
+        return tx.execute(s->{
+            Work w=work(request.attemptId(),true);
+            Binding b=binding(w.attempt());
+            // Same lock order as execution; never lock Workspace first and then attempt.
+            if(!caller.tenantId().equals(w.tenant())||!caller.principalId().equals(w.caller())||!workspace.equals(b.workspaceId()))
+                throw Failure.missing();
+            Reg r=getReg(w.registration(),false);
+            if(w.epoch()!=request.leaseEpoch())throw Failure.conflict("Lease epoch changed");
+            requireLiveExecutionLease(r,w);localWorkspace(w,b);
+            long head=workspaces.ownerHead(caller,workspace);
+            if(head!=request.baseRevision()||b.workspaceRevision()!=head)throw Failure.conflict("Workspace base changed");
+            return workspaces.issue(workspace,b.sessionId(),w.task(),w.attempt(),w.epoch(),head,request.path());
+        });
+    }
+    public Snapshot ownerWorkspaceSnapshot(Principal caller,String workspace,Long revision,String path){
+        policy.checkAdmission(caller);
+        if(!WorkspaceContract.readPath(path)||revision!=null&&revision<1)throw Failure.bad("Invalid snapshot path or revision");
+        return tx.execute(s->{
+            long head=workspaces.ownerHead(caller,workspace),selected=revision==null?head:revision;
+            if(selected>head)throw Failure.missing();
+            return workspaces.snapshot(workspace,selected,path);
+        });
+    }
+    public Snapshot workerWorkspaceSnapshot(Principal worker,String registration,String attempt,long epoch,String path){
+        if(epoch<1||!WorkspaceContract.readPath(path))throw Failure.bad("Invalid snapshot path or lease epoch");
+        return tx.execute(s->{
+            Reg r=current(worker,registration);Work w=work(attempt,true);owner(worker,r,w,epoch);
+            Binding b=binding(attempt);requireLiveExecutionLease(r,w);localWorkspace(w,b);
+            return workspaces.snapshot(b.workspaceId(),b.workspaceRevision(),path);
+        });
+    }
+    private Grant boundGrant(Work w,Binding b,String grantId){
+        Grant g=workspaces.grant(grantId);
+        if(!g.attemptId().equals(w.attempt())||!g.controlTaskId().equals(w.task())||g.leaseEpoch()!=w.epoch()||
+            !g.sessionId().equals(b.sessionId())||!g.workspaceId().equals(b.workspaceId())||g.baseRevision()!=b.workspaceRevision())
+            throw Failure.missing();
+        return g;
+    }
+    public Stage stageWorkspace(Principal worker,String registration,String attempt,StageRequest request){
+        if(request==null||request.leaseEpoch()<1||!key(request.grantId()))throw Failure.bad("Valid staging grant required");
+        final byte[] content;
+        try{content=WorkspaceContract.decode(request.contentBase64(),request.contentDigest());}
+        catch(IllegalArgumentException e){throw Failure.bad("Invalid bounded workspace content or SHA-256");}
+        return tx.execute(s->{
+            Reg r=current(worker,registration);Work w=work(attempt,true);owner(worker,r,w,request.leaseEpoch());
+            Binding b=binding(attempt);requireLiveExecutionLease(r,w);localWorkspace(w,b);
+            Grant g=boundGrant(w,b,request.grantId());
+            return workspaces.stage(g,content,request.contentDigest());
+        });
+    }
+    public Promotion promoteWorkspace(Principal worker,String registration,String attempt,Promote request){
+        if(request==null||request.leaseEpoch()<1||request.expectedRevision()<1||!key(request.grantId())||
+            request.contentDigest()==null||!request.contentDigest().matches("[0-9a-f]{64}"))
+            throw Failure.bad("Valid grant, expected revision and content digest required");
+        return tx.execute(s->{
+            Reg r=current(worker,registration);Work w=work(attempt,true);owner(worker,r,w,request.leaseEpoch());
+            Binding b=binding(attempt);requireLiveExecutionLease(r,w);localWorkspace(w,b);
+            Grant g=boundGrant(w,b,request.grantId());
+            return workspaces.promote(g,request.expectedRevision(),request.contentDigest(),
+                ()->requireLiveExecutionLease(r,work(attempt,false)));
         });
     }
     public CompletionReceipt complete(Principal worker,String registration,String attempt,Completion event){

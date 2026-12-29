@@ -4,6 +4,9 @@ import com.jayway.jsonpath.JsonPath;
 import io.agentpoc.domain.Contracts.*;
 import io.agentpoc.worker.WorkerGateway;
 import io.agentpoc.worker.WorkerGateway.*;
+import io.agentpoc.worker.WorkspaceContract;
+import io.agentpoc.worker.WorkspaceContract.*;
+import io.agentpoc.worker.WorkspaceFileLayer;
 import io.agentpoc.worker.JavaSubprocessRuntime;
 import io.agentpoc.a2a.A2ADispatchService.*;
 import io.agentpoc.a2a.A2AWorkerClient;
@@ -429,6 +432,54 @@ class PersistedReplayRestartTest {
                 assertThat(db.queryForObject("SELECT count(*) FROM cp_graph_revision_history",Long.class)).isEqualTo(2);
                 assertThat(db.queryForObject("SELECT count(*) FROM cp_attempt",Long.class)).isEqualTo(2);
                 assertThat(db.queryForObject("SELECT count(*) FROM cp_inbox",Long.class)).isEqualTo(1);
+            }
+        }
+    }
+
+    @Test void workspaceStageAndPromotionReceiptSurviveControlPlaneRestart()throws Exception{
+        try(var pg=EmbeddedPostgres.builder().setServerConfig("unix_socket_directories","").start()){
+            String workspace,route,grantId,digest,requestBody;
+            try(var first=start(pg,true)){
+                var json=first.getBean(ObjectMapper.class);
+                assertThat(request(first,"POST","/v1/tasks",CALLER,json.writeValueAsString(
+                    new CreateTask("cap.validate-artifact","1.0.0","artifact://sample@v1","workspace-restart"))).code()).isEqualTo(201);
+                var reg=request(first,"POST","/v1/worker-gateway/registrations",WORKER,json.writeValueAsString(new Register("workspace-restart",WorkerGateway.DIRECT,WorkerGateway.VERSION)));
+                assertThat(reg.code()).isEqualTo(200);String prefix="/v1/worker-gateway/registrations/"+reg.field("$.registrationId");
+                var claimed=request(first,"POST",prefix+"/leases:acquire",WORKER,json.writeValueAsString(new Claim("workspace-restart")));
+                assertThat(claimed.code()).isEqualTo(200);var lease=json.readValue(claimed.body(),ManagedLease.class);
+                workspace=lease.binding().workspaceId();route=prefix+"/leases/"+lease.lease().attemptId()+"/workspace";
+                var granted=request(first,"POST","/v1/workspaces/"+workspace+"/write-grants",CALLER,
+                    json.writeValueAsString(new GrantRequest(lease.lease().attemptId(),1,1,"outputs/restart.txt")));
+                assertThat(granted.code()).isEqualTo(200);var grant=json.readValue(granted.body(),Grant.class);grantId=grant.grantId();
+                try(var layer=new WorkspaceFileLayer(lease)){
+                    var stage=layer.stage(grant,"durable staged bytes".getBytes(java.nio.charset.StandardCharsets.UTF_8));digest=stage.contentDigest();
+                    assertThat(request(first,"POST",route+"/stage",WORKER,json.writeValueAsString(stage)).code()).isEqualTo(200);
+                    requestBody=json.writeValueAsString(new Promote(1,grantId,1,digest));
+                }
+                assertThat(request(first,"GET","/v1/workspaces/"+workspace+"/files?path=outputs/restart.txt",CALLER,null).code()).isEqualTo(404);
+            }
+            String artifactId;
+            try(var second=start(pg,true)){
+                var result=request(second,"POST",route+"/promote",WORKER,requestBody);
+                assertThat(result.code()).isEqualTo(200);assertThat(result.field("$.artifact.revision")).isEqualTo("2");
+                artifactId=result.field("$.artifact.artifactId"); // worker may lose this response
+            }
+            try(var third=start(pg,true)){
+                var replay=request(third,"POST",route+"/promote",WORKER,requestBody);
+                assertThat(replay.code()).isEqualTo(200);assertThat(replay.field("$.replayed")).isEqualTo("true");
+                assertThat(replay.field("$.artifact.artifactId")).isEqualTo(artifactId);
+                var current=request(third,"GET","/v1/workspaces/"+workspace+"/files?path=outputs/restart.txt",CALLER,null);
+                assertThat(current.code()).isEqualTo(200);
+                var s=third.getBean(ObjectMapper.class).readValue(current.body(),Snapshot.class);
+                assertThat(s.snapshotRevision()).isEqualTo(2);
+                assertThat(s.artifact().contentDigest()).isEqualTo(digest);
+                assertThat(WorkspaceContract.decode(s.contentBase64(),digest)).isEqualTo("durable staged bytes".getBytes(java.nio.charset.StandardCharsets.UTF_8));
+                var db=third.getBean(JdbcTemplate.class);
+                assertThat(db.queryForObject("SELECT count(*) FROM cp_workspace_stage",Long.class)).isEqualTo(1);
+                assertThat(db.queryForObject("SELECT count(*) FROM cp_workspace_artifact",Long.class)).isEqualTo(2);
+                assertThat(db.queryForObject("SELECT revision FROM cp_workspace WHERE workspace_id=?",Long.class,workspace)).isEqualTo(2);
+                assertThat(db.queryForObject("SELECT count(*) FROM cp_artifact",Long.class)).isZero();
+                assertThat(db.queryForObject("SELECT count(*) FROM cp_inbox",Long.class)).isZero();
             }
         }
     }
