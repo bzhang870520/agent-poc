@@ -6,6 +6,8 @@ import io.agentpoc.a2a.A2ADispatchService.*;
 import io.agentpoc.domain.Failure;
 import io.agentpoc.identity.FixtureIdentity;
 import io.agentpoc.task.TaskService;
+import io.agentpoc.task.TaskLifecycleService;
+import io.agentpoc.task.TaskLifecycleService.*;
 import io.agentpoc.graph.GraphService;
 import io.agentpoc.graph.GraphService.*;
 import org.springframework.http.ResponseEntity;
@@ -20,7 +22,8 @@ public class ControlPlaneController {
     private final FixtureIdentity identity;
     private final GraphService graphs;
     private final A2ADispatchService a2a;
-    public ControlPlaneController(TaskService tasks,FixtureIdentity identity,GraphService graphs,A2ADispatchService a2a){this.tasks=tasks;this.identity=identity;this.graphs=graphs;this.a2a=a2a;}
+    private final TaskLifecycleService lifecycle;
+    public ControlPlaneController(TaskService tasks,FixtureIdentity identity,GraphService graphs,A2ADispatchService a2a,TaskLifecycleService lifecycle){this.tasks=tasks;this.identity=identity;this.graphs=graphs;this.a2a=a2a;this.lifecycle=lifecycle;}
     private Principal caller(String token){return identity.authenticate(token,PrincipalType.AGENT);}
     private Principal worker(String token){return identity.authenticate(token,PrincipalType.WORKER);}
 
@@ -42,6 +45,18 @@ public class ControlPlaneController {
     @GetMapping("/tasks/{taskId}")
     public TaskView get(@RequestHeader(value="Authorization",required=false) String auth,@PathVariable String taskId){
         return tasks.get(caller(auth),taskId);
+    }
+    @PostMapping("/tasks/{taskId}:cancel")
+    public Receipt cancel(@RequestHeader(value="Authorization",required=false) String auth,@PathVariable String taskId,@RequestBody Cancel request){
+        return lifecycle.cancel(caller(auth),taskId,request);
+    }
+    @PostMapping("/tasks/{taskId}:dispose")
+    public Receipt dispose(@RequestHeader(value="Authorization",required=false) String auth,@PathVariable String taskId,@RequestBody Dispose request){
+        return lifecycle.dispose(caller(auth),taskId,request);
+    }
+    @GetMapping("/tasks/{taskId}/termination")
+    public Receipt termination(@RequestHeader(value="Authorization",required=false) String auth,@PathVariable String taskId){
+        return lifecycle.get(caller(auth),taskId);
     }
     @PostMapping("/worker-leases:acquire")
     public ResponseEntity<Lease> acquire(@RequestHeader(value="Authorization",required=false) String auth,

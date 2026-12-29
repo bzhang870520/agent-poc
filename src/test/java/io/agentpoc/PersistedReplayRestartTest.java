@@ -7,6 +7,7 @@ import io.agentpoc.worker.WorkerGateway.*;
 import io.agentpoc.worker.WorkspaceContract;
 import io.agentpoc.worker.WorkspaceContract.*;
 import io.agentpoc.worker.WorkspaceDelegationContract.*;
+import io.agentpoc.task.TaskLifecycleService.*;
 import io.agentpoc.worker.WorkspaceFileLayer;
 import io.agentpoc.worker.JavaSubprocessRuntime;
 import io.agentpoc.a2a.A2ADispatchService.*;
@@ -539,6 +540,36 @@ class PersistedReplayRestartTest {
                 assertThat(db.queryForObject("SELECT count(*) FROM cp_workspace_artifact",Long.class)).isEqualTo(1);
                 assertThat(db.queryForObject("SELECT count(*) FROM cp_workspace_stage",Long.class)).isEqualTo(1);
                 assertThat(db.queryForObject("SELECT count(*) FROM cp_inbox",Long.class)).isEqualTo(1);
+            }
+        }
+    }
+
+    @Test void cancellationReceiptAndFencedAttemptSurviveRestart()throws Exception{
+        try(var pg=EmbeddedPostgres.builder().setServerConfig("unix_socket_directories","").start()){
+            String task,reg,attempt,command,completion;
+            try(var first=start(pg,true)){
+                var json=first.getBean(ObjectMapper.class);
+                var admitted=request(first,"POST","/v1/tasks",CALLER,json.writeValueAsString(new CreateTask("cap.validate-artifact","1.0.0","artifact://sample@v1","termination-restart")));
+                assertThat(admitted.code()).isEqualTo(201);task=admitted.field("$.task.controlTaskId");
+                var registered=request(first,"POST","/v1/worker-gateway/registrations",WORKER,json.writeValueAsString(new Register("termination-restart",WorkerGateway.DIRECT,WorkerGateway.VERSION)));
+                reg=registered.field("$.registrationId");String prefix="/v1/worker-gateway/registrations/"+reg;
+                var claimed=request(first,"POST",prefix+"/leases:acquire",WORKER,json.writeValueAsString(new Claim("termination-restart")));
+                var l=json.readValue(claimed.body(),ManagedLease.class);attempt=l.lease().attemptId();
+                completion=json.writeValueAsString(new io.agentpoc.worker.InProcessToolRuntime().execute(l));
+                command=json.writeValueAsString(new Cancel("durable-cancel",2));
+                assertThat(request(first,"POST","/v1/tasks/"+task+":cancel",CALLER,command).code()).isEqualTo(200);
+            }
+            try(var second=start(pg,true)){
+                var replay=request(second,"POST","/v1/tasks/"+task+":cancel",CALLER,command);
+                assertThat(replay.code()).isEqualTo(200);assertThat(replay.field("$.replayed")).isEqualTo("true");
+                assertThat(replay.field("$.terminalRevision")).isEqualTo("3");
+                assertThat(request(second,"GET","/v1/tasks/"+task+"/termination",CALLER,null).field("$.status")).isEqualTo("CANCELED");
+                assertThat(request(second,"POST","/v1/worker-gateway/registrations/"+reg+"/leases/"+attempt+"/events",WORKER,completion).code()).isEqualTo(409);
+                var db=second.getBean(JdbcTemplate.class);
+                assertThat(db.queryForObject("SELECT status FROM cp_attempt WHERE attempt_id=?",String.class,attempt)).isEqualTo("CANCELED");
+                assertThat(db.queryForObject("SELECT count(*) FROM cp_task_termination",Long.class)).isEqualTo(1);
+                assertThat(db.queryForObject("SELECT count(*) FROM cp_artifact",Long.class)).isZero();
+                assertThat(db.queryForObject("SELECT count(*) FROM cp_inbox",Long.class)).isZero();
             }
         }
     }

@@ -6,6 +6,7 @@ import io.agentpoc.graph.GraphService;
 import io.agentpoc.policy.FixturePolicy;
 import io.agentpoc.registry.FixtureRegistry;
 import io.agentpoc.task.TaskService;
+import io.agentpoc.task.TaskLifecycleService;
 import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.jdbc.core.RowMapper;
 import org.springframework.stereotype.Service;
@@ -45,8 +46,9 @@ public class AgentMessageGateway {
     private final TaskService tasks;
     private final GraphService graphs;
     private final FixturePolicy policy;
-    public AgentMessageGateway(JdbcTemplate db,TransactionTemplate tx,TaskService tasks,GraphService graphs,FixturePolicy policy){
-        this.db=db;this.tx=tx;this.tasks=tasks;this.graphs=graphs;this.policy=policy;
+    private final TaskLifecycleService lifecycle;
+    public AgentMessageGateway(JdbcTemplate db,TransactionTemplate tx,TaskService tasks,GraphService graphs,FixturePolicy policy,TaskLifecycleService lifecycle){
+        this.db=db;this.tx=tx;this.tasks=tasks;this.graphs=graphs;this.policy=policy;this.lifecycle=lifecycle;
     }
     private static String uuid(){return UUID.randomUUID().toString();}
     private static String wireState(String state){
@@ -64,6 +66,8 @@ public class AgentMessageGateway {
             case "TaskAccepted" -> "ACCEPTED";
             case "AttemptStarted","GraphStarted","WorkerRebound" -> "RUNNING";
             case "TaskCompleted" -> "COMPLETED";
+            case "TaskCanceled" -> "CANCELED";
+            case "TaskFailed" -> "FAILED";
             default -> throw new IllegalStateException("Unsupported event in inbound fixture: "+type);
         };
     }
@@ -120,6 +124,13 @@ public class AgentMessageGateway {
         policy.checkAdmission(caller);
         return db.query(SELECT+SCOPE+" AND e.task_revision=t.revision",(r,n)->snapshot(r,false),
             caller.tenantId(),caller.principalId(),id).stream().findFirst().orElseThrow(Failure::missing);
+    }
+    public Snapshot cancel(Principal caller,String id){
+        Snapshot current=get(caller,id);
+        if(current.terminal())throw new Failure(400,"TASK_NOT_CANCELABLE","Task is terminal; use GetTask");
+        try{lifecycle.cancel(caller,current.controlTaskId(),new TaskLifecycleService.Cancel("a2a-cancel",current.revision()));}
+        catch(Failure f){if(f.status()==409)throw new Failure(400,"TASK_NOT_CANCELABLE",f.getMessage());throw f;}
+        return get(caller,id);
     }
     /** Immutable event rows are written with the same task transaction. Replay strictly after snapshot revision.
         Only the supported M1 and fixed M2 root Task lifecycles are projected. */

@@ -127,7 +127,7 @@ public class GraphService {
         if(roots.isEmpty())throw Failure.missing();
         var root=roots.getFirst();
         var nodes=db.query("""
-            SELECT n.node_id,n.capability_id,n.control_task_id,CASE WHEN n.retired_revision IS NOT NULL THEN 'SUPERSEDED' ELSE COALESCE(t.status,'WAITING') END,t.artifact_id,
+            SELECT n.node_id,n.capability_id,n.control_task_id,CASE WHEN n.retired_revision IS NOT NULL THEN 'SUPERSEDED' ELSE COALESCE(t.status,CASE WHEN ?='CANCELED' THEN 'CANCELED' ELSE 'WAITING' END) END,t.artifact_id,
                 p.action_id,p.action_version,p.catalog_revision,
                 CASE WHEN n.retired_revision IS NULL AND t.status IS DISTINCT FROM 'COMPLETED' AND NOT c.enabled THEN 'CAPABILITY_DISABLED'
                      WHEN n.retired_revision IS NULL AND t.status IS DISTINCT FROM 'COMPLETED' AND c.revision<>p.catalog_revision THEN 'CAPABILITY_REVISION_CHANGED'
@@ -136,7 +136,7 @@ public class GraphService {
             LEFT JOIN cp_plan_node p USING(graph_id,node_id) LEFT JOIN cp_planning_catalog c USING(action_id)
             WHERE n.graph_id=? ORDER BY n.node_id
             """,(r,n)->new Node(r.getString(1),r.getString(2),r.getString(3),r.getString(4),r.getString(5),
-                r.getString(6),r.getString(7),r.getObject(8,Long.class),r.getString(9),r.getLong(10),r.getObject(11,Long.class)),graph);
+                r.getString(6),r.getString(7),r.getObject(8,Long.class),r.getString(9),r.getLong(10),r.getObject(11,Long.class)),root.status(),graph);
         var edges=db.query("""
             SELECT e.source_node_id,e.target_node_id,e.input_name FROM cp_graph_edge e
             JOIN cp_graph_node src ON src.graph_id=e.graph_id AND src.node_id=e.source_node_id

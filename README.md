@@ -1,6 +1,6 @@
 # agent-poc
 
-Enterprise Agent control-plane proof of concept. 当前实现 M0/M1/M2/M3/M4/M5/M6/M7/M8/M9/M10/M11/M12/M13/M14（跨 Agent Workspace 授权、版本与撤权），Java + Spring Boot + PostgreSQL。
+Enterprise Agent control-plane proof of concept. 当前实现 M0/M1/M2/M3/M4/M5/M6/M7/M8/M9/M10/M11/M12/M13/M14/M15（Task 终止、执行隔离与对账边界），Java + Spring Boot + PostgreSQL。
 
 - [架构总览](docs/control-plane-v0.1.md)
 - [最小 PoC 范围](docs/integration-review-poc-v0.1.md)
@@ -26,5 +26,7 @@ Enterprise Agent control-plane proof of concept. 当前实现 M0/M1/M2/M3/M4/M5/
 - [M13 Workspace 共享、隔离写层与版本提交验收](docs/implementation-m13.md)
 
 - [M14 跨 Agent Workspace 授权、最小权限与撤权验收](docs/implementation-m14.md)
+
+- [M15 Task 生命周期、安全终止与效果对账边界](docs/implementation-m15.md)
 
 本项目使用完全合成数据和 fixture 身份，不可直接用于生产。
