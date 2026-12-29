@@ -186,3 +186,39 @@ CREATE TABLE IF NOT EXISTS fixture_target_receipt (
     applied_attempt_id text NOT NULL REFERENCES cp_attempt(attempt_id),
     applied_at timestamptz NOT NULL DEFAULT clock_timestamp()
 );
+
+-- M4 immutable planner proposals; planning never creates a dispatch.
+CREATE TABLE IF NOT EXISTS cp_planning_catalog (
+    action_id text PRIMARY KEY,
+    enabled boolean NOT NULL,
+    revision bigint NOT NULL CHECK(revision > 0)
+);
+INSERT INTO cp_planning_catalog VALUES
+    ('prepare',true,1),('analyze',true,1),('analyze-local',true,1),('validate',true,1),('combine',true,1)
+    ON CONFLICT DO NOTHING;
+CREATE TABLE IF NOT EXISTS cp_plan_proposal (
+    plan_id text PRIMARY KEY,
+    tenant_id text NOT NULL,
+    caller_id text NOT NULL,
+    input_artifact_ref text NOT NULL,
+    goal_id text NOT NULL,
+    catalog_digest text NOT NULL,
+    evidence_json text NOT NULL,
+    snapshot_json text NOT NULL,
+    proposal_json text NOT NULL
+);
+CREATE TABLE IF NOT EXISTS cp_graph_plan (
+    graph_id text PRIMARY KEY REFERENCES cp_graph(graph_id),
+    plan_id text NOT NULL UNIQUE REFERENCES cp_plan_proposal(plan_id),
+    terminal_node_id text NOT NULL,
+    submission_key text NOT NULL
+);
+CREATE TABLE IF NOT EXISTS cp_plan_node (
+    graph_id text NOT NULL,
+    node_id text NOT NULL,
+    action_id text NOT NULL REFERENCES cp_planning_catalog(action_id),
+    action_version text NOT NULL,
+    catalog_revision bigint NOT NULL CHECK(catalog_revision>0),
+    PRIMARY KEY(graph_id,node_id),
+    FOREIGN KEY(graph_id,node_id) REFERENCES cp_graph_node(graph_id,node_id)
+);

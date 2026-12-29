@@ -53,7 +53,8 @@ class ControlPlaneIntegrationTest {
         r.add("poc.denied-token",()->DENIED);
     }
     @BeforeEach void clean(){
-        db.execute("TRUNCATE cp_task CASCADE");
+        db.execute("TRUNCATE cp_task,cp_plan_proposal CASCADE");
+        db.update("UPDATE cp_planning_catalog SET enabled=true,revision=1");
     }
     @AfterAll static void close() throws IOException { POSTGRES.close(); }
 
@@ -343,6 +344,143 @@ class ControlPlaneIntegrationTest {
         var join=claim();assertThat(join.capabilityId()).isEqualTo(GraphService.COMBINE);
         assertThat(request("POST","/v1/worker-leases:acquire?profile=graph-v1",WORKER,null).status()).isEqualTo(204);
         assertThat(finish(join,local(join)).status()).isEqualTo(200);
+        assertThat(count("cp_inbox")).isEqualTo(1);
+    }
+
+    private Resp propose(String goal,String seed,List<Map<String,Object>> evidence,String token)throws Exception{
+        return request("POST","/v1/plans:propose",token,json.writeValueAsString(Map.of("goalId",goal,"inputArtifactRef",seed,"evidenceRefs",evidence)));
+    }
+    private Resp admitPlan(String plan,String key,String actor)throws Exception{
+        return request("POST","/v1/task-graphs:admit-plan",actor,json.writeValueAsString(Map.of("planId",plan,"submissionKey",key)));
+    }
+    private Map<String,Object> evidence(String artifact,int version){return Map.of("artifactId",artifact,"version",version);}
+    @Test void goapProposalCompilesToParallelGraphAndReusesOnlyVerifiedArtifacts()throws Exception{
+        String seed="artifact://sample@v1";
+        Resp proposal=propose("goal.combined",seed,List.of(),CALLER);
+        assertThat(proposal.status()).withFailMessage(proposal.body()).isEqualTo(201);
+        String plan=proposal.field("$.planId");
+        assertThat(proposal.field("$.proposal.outcome")).isEqualTo("FOUND");
+        assertThat(proposal.field("$.proposal.totalCost")).isEqualTo("6");
+        assertThat(proposal.field("$.snapshot.facts.validation")).isEqualTo("UNKNOWN");
+        assertThat(count("cp_task")).isZero();assertThat(count("cp_dispatch")).isZero();
+        assertThat(request("GET","/v1/plans/"+plan,OTHER,null).status()).isEqualTo(404);
+        assertThat(admitPlan(plan,"other",OTHER).status()).isEqualTo(404);
+        assertThat(propose("goal.combined",seed,List.of(),DENIED).status()).isEqualTo(403);
+        Resp admitted=admitPlan(plan,"planned",CALLER);assertThat(admitted.status()).withFailMessage(admitted.body()).isEqualTo(201);
+        String root=admitted.field("$.graph.rootTaskId"),graph=admitted.field("$.graph.graphId");
+        assertThat(admitPlan(plan,"planned",CALLER).field("$.graph.graphId")).isEqualTo(graph);
+        assertThat(admitPlan(plan,"duplicate-with-new-key",CALLER).status()).isEqualTo(409);
+        assertThat(count("cp_graph_edge")).isEqualTo(4);assertThat(count("cp_plan_node")).isEqualTo(4);
+        var prep=claim();assertThat(prep.capabilityId()).isEqualTo(GraphService.PREPARE);
+        assertThat(finish(prep,local(prep)).status()).isEqualTo(200);
+        String preparedArtifact=request("GET","/v1/tasks/"+prep.controlTaskId(),CALLER,null).field("$.artifactId");
+        var left=claim();var right=claim();
+        Lease analyze=left.capabilityId().equals(GraphService.ANALYZE)?left:right;
+        Lease validate=left.capabilityId().equals(GraphService.VALIDATE)?left:right;
+        var client=new A2AWorkerClient(json);
+        try(var a=new Peer(true);var b=new Peer(false)){
+            assertThat(finish(analyze,client.execute(analyze,a.registration())).status()).isEqualTo(200);
+            assertThat(request("POST","/v1/worker-leases:acquire?profile=graph-v1",WORKER,null).status()).isEqualTo(204);
+            assertThat(finish(validate,client.execute(validate,b.registration())).status()).isEqualTo(200);
+        }
+        String validationArtifact=request("GET","/v1/tasks/"+validate.controlTaskId(),CALLER,null).field("$.artifactId");
+        var join=claim();assertThat(join.capabilityId()).isEqualTo(GraphService.COMBINE);assertThat(finish(join,local(join)).status()).isEqualTo(200);
+        assertThat(request("GET","/v1/tasks/"+root,CALLER,null).field("$.status")).isEqualTo("COMPLETED");
+        assertThat(count("cp_inbox")).isEqualTo(1);
+        assertThat(request("GET","/v1/plans/"+plan,CALLER,null).field("$.snapshot.facts.validation")).isEqualTo("UNKNOWN");
+        var refs=List.of(evidence(preparedArtifact,1),evidence(validationArtifact,1));
+        assertThat(propose("goal.combined",seed,refs,OTHER).status()).isEqualTo(404);
+        assertThat(propose("goal.combined","artifact://other@v1",refs,CALLER).status()).isEqualTo(404);
+        assertThat(propose("goal.combined",seed,List.of(evidence(validationArtifact,2)),CALLER).status()).isEqualTo(404);
+        var reuse=propose("goal.combined",seed,refs,CALLER);
+        assertThat(reuse.field("$.proposal.totalCost")).isEqualTo("3");
+        assertThat(reuse.field("$.snapshot.facts.validation")).isEqualTo("TRUE");
+        var second=admitPlan(reuse.field("$.planId"),"reuse",CALLER);
+        assertThat(second.status()).withFailMessage(second.body()).isEqualTo(201);
+        assertThat(json.readTree(second.body()).path("graph").path("nodes").size()).isEqualTo(2);
+        var next=claim();assertThat(next.capabilityId()).isEqualTo(GraphService.ANALYZE);
+        assertThat(next.graphWork().inputs().getFirst().artifactId()).isEqualTo(preparedArtifact);
+        try(var a=new Peer(true)){assertThat(finish(next,client.execute(next,a.registration())).status()).isEqualTo(200);}
+        var combine=claim();assertThat(combine.capabilityId()).isEqualTo(GraphService.COMBINE);
+        assertThat(combine.graphWork().inputs().stream().filter(x->x.name().equals("validation")).findFirst().orElseThrow().artifactId()).isEqualTo(validationArtifact);
+        assertThat(finish(combine,local(combine)).status()).isEqualTo(200);
+        assertThat(count("cp_attempt")).isEqualTo(6);assertThat(count("cp_inbox")).isEqualTo(2);
+        var satisfied=propose("goal.validation",seed,List.of(evidence(validationArtifact,1)),CALLER);
+        assertThat(satisfied.field("$.proposal.outcome")).isEqualTo("ALREADY_SATISFIED");
+        assertThat(admitPlan(satisfied.field("$.planId"),"satisfied",CALLER).status()).isEqualTo(422);
+        assertThat(count("cp_attempt")).isEqualTo(6);
+    }
+
+    @Test void staleCatalogRequiresReplanAndLocalAlternativeIsActuallyExecutable()throws Exception{
+        String seed="artifact://sample@v1";
+        var first=propose("goal.analysis",seed,List.of(),CALLER);
+        assertThat(first.field("$.proposal.totalCost")).isEqualTo("3");
+        db.update("UPDATE cp_planning_catalog SET enabled=false,revision=revision+1 WHERE action_id='analyze'");
+        assertThat(admitPlan(first.field("$.planId"),"stale",CALLER).status()).isEqualTo(409);
+        assertThat(count("cp_task")).isZero();
+        var alt=propose("goal.analysis",seed,List.of(),CALLER);
+        assertThat(alt.field("$.proposal.totalCost")).isEqualTo("9");
+        assertThat(alt.field("$.proposal.proposedSteps[1].capabilityId")).isEqualTo(GraphService.ANALYZE_LOCAL);
+        var graph=admitPlan(alt.field("$.planId"),"local-route",CALLER);
+        assertThat(graph.status()).isEqualTo(201);
+        var p=claim();assertThat(finish(p,local(p)).status()).isEqualTo(200);
+        var a=claim();assertThat(a.capabilityId()).isEqualTo(GraphService.ANALYZE_LOCAL);
+        assertThat(finish(a,local(a)).status()).isEqualTo(200);
+        assertThat(request("GET","/v1/tasks/"+graph.field("$.graph.rootTaskId"),CALLER,null).field("$.status")).isEqualTo("COMPLETED");
+        assertThat(count("cp_a2a_interaction")).isZero();assertThat(count("cp_attempt")).isEqualTo(2);
+        db.update("UPDATE cp_planning_catalog SET enabled=false,revision=revision+1 WHERE action_id='analyze-local'");
+        var unreachable=propose("goal.analysis",seed,List.of(),CALLER);
+        assertThat(unreachable.field("$.proposal.outcome")).isEqualTo("UNREACHABLE");
+        assertThat(admitPlan(unreachable.field("$.planId"),"no-route",CALLER).status()).isEqualTo(422);
+    }
+    @Test void forgedProposalCannotInjectUnregisteredGovernedCapability()throws Exception{
+        var plan=propose("goal.analysis","artifact://sample@v1",List.of(),CALLER);String id=plan.field("$.planId");
+        String stored=db.queryForObject("SELECT proposal_json FROM cp_plan_proposal WHERE plan_id=?",String.class,id);
+        db.update("UPDATE cp_plan_proposal SET proposal_json=? WHERE plan_id=?",stored.replace("cap.analyze","cap.fixture-update"),id);
+        assertThat(admitPlan(id,"forged",CALLER).status()).isEqualTo(422);
+        assertThat(count("cp_task")).isZero();assertThat(count("cp_dispatch")).isZero();assertThat(count("cp_governed_action")).isZero();
+    }
+    @Test void admittedCapabilityRevisionChangeFencesExistingNodeEvenIfReenabled()throws Exception{
+        var plan=propose("goal.analysis","artifact://sample@v1",List.of(),CALLER);
+        var graph=admitPlan(plan.field("$.planId"),"revocation",CALLER);
+        var p=claim();assertThat(finish(p,local(p)).status()).isEqualTo(200);
+        db.update("UPDATE cp_planning_catalog SET enabled=false,revision=revision+1 WHERE action_id='analyze'");
+        assertThat(request("POST","/v1/worker-leases:acquire?profile=graph-v1",WORKER,null).status()).isEqualTo(204);
+        db.update("UPDATE cp_planning_catalog SET enabled=true,revision=revision+1 WHERE action_id='analyze'");
+        assertThat(request("POST","/v1/worker-leases:acquire?profile=graph-v1",WORKER,null).status()).isEqualTo(204);
+        assertThat(count("cp_attempt")).isEqualTo(1);
+        assertThat(request("GET","/v1/task-graphs/"+graph.field("$.graph.graphId"),CALLER,null).field("$.nodes[?(@.nodeId=='analyze')].blockedReason")).contains("CAPABILITY_REVISION_CHANGED");
+        assertThat(request("GET","/v1/tasks/"+graph.field("$.graph.rootTaskId"),CALLER,null).field("$.status")).isEqualTo("RUNNING");
+        // Fresh proposal can use verified output of old completed prepare, without repeating it.
+        String artifact=request("GET","/v1/tasks/"+p.controlTaskId(),CALLER,null).field("$.artifactId");
+        var fresh=propose("goal.analysis","artifact://sample@v1",List.of(evidence(artifact,1)),CALLER);
+        assertThat(fresh.field("$.proposal.totalCost")).isEqualTo("2");
+        assertThat(admitPlan(fresh.field("$.planId"),"fresh",CALLER).status()).isEqualTo(201);
+        Lease lease=claim();assertThat(lease.capabilityId()).isEqualTo(GraphService.ANALYZE);
+        try(var a=new Peer(true)){
+            var completion=new A2AWorkerClient(json).execute(lease,a.registration());
+            db.update("UPDATE cp_planning_catalog SET enabled=false,revision=revision+1 WHERE action_id='analyze'");
+            assertThat(finish(lease,completion).status()).isEqualTo(403);
+        }
+        assertThat(count("cp_artifact")).isEqualTo(1);assertThat(count("cp_a2a_interaction")).isZero();assertThat(count("cp_inbox")).isZero();
+    }
+
+    @Test void concurrentPlanAdmissionCreatesExactlyOneGraphAndDispatch() throws Exception{
+        var plan=propose("goal.prepared","artifact://sample@v1",List.of(),CALLER);String id=plan.field("$.planId");
+        var gate=new CountDownLatch(1);
+        try(var pool=Executors.newFixedThreadPool(4)){
+            List<Future<Resp>> calls=new ArrayList<>();
+            for(int i=0;i<4;i++)calls.add(pool.submit(()->{gate.await();return admitPlan(id,"same-plan",CALLER);}));
+            gate.countDown();List<Resp> result=new ArrayList<>();
+            for(var call:calls)result.add(call.get(30,TimeUnit.SECONDS));
+            assertThat(result.stream().filter(x->x.status()==201).count()).isEqualTo(1);
+            assertThat(result).allMatch(x->x.status()==200||x.status()==201);
+            assertThat(result.stream().map(x->x.field("$.graph.graphId")).distinct()).hasSize(1);
+            assertThat(result.getFirst().field("$.graph.planId")).isEqualTo(id);
+            assertThat(result.getFirst().field("$.graph.terminalNodeId")).isEqualTo("prepare");
+        }
+        assertThat(count("cp_graph")).isEqualTo(1);assertThat(count("cp_task")).isEqualTo(2);assertThat(count("cp_dispatch")).isEqualTo(1);
+        var p=claim();assertThat(finish(p,local(p)).status()).isEqualTo(200);
         assertThat(count("cp_inbox")).isEqualTo(1);
     }
 }
