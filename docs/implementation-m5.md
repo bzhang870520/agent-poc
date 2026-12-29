@@ -2,7 +2,7 @@
 
 ## 目前状态（2026-12-29）
 
-**无真实模型依赖的部分已经实测；真实 OpenAI API 对照尚待测试凭证。** 不以 fixture 响应模拟真实模型质量或 token 数据。
+**真实 Embabel Adapter 与 OpenAI Direct 规划对照均已实测，五个合成案例有效，三条可执行路线符合参考成本。** 不以 fixture 响应模拟真实模型质量或 token 数据。
 
 ### 三种可插拔 PlannerPort
 
@@ -41,7 +41,7 @@
 - 2026-12-29 13:51 CST 默认 `mvn clean test`：31 tests, 0 failures, 0 errors, 0 skipped（默认无 Embabel dependency；共享路径回归）。
 - 2026-12-29 13:49 CST 可选 `mvn -Pembabel test`：33 tests, 0 failures, 0 errors, 0 skipped，全部 M1–M4 27 项和 M5 六项。真实二进制 adapter 运行确认，不含真实模型测试。
 
-### 真实模型对照（pending）
+### 真实模型对照（运行方式）
 
 从 M5 分支在可信本机执行：
 
@@ -57,4 +57,31 @@
 
 First explicitly enabled live comparison: the two model-free planners produced valid results on all five fixtures, matching reference costs 6/3/9 on all three executable paths. All five OpenAI attempts returned HTTP 401; no model output, model ID or token usage was returned. The integration test assertion failed, not Java compilation. The exact authentication cause was not recorded by the initial runner. No billing conclusion follows from the absence of usage.
 
-The follow-up adds local key-shape validation and whitespace normalization, allowlisted upstream error categories (never raw response messages), and stops remaining hosted calls after the first upstream rejection. The summary separately counts executable reference-cost matches out of three. Non-paid regression: `mvn -B -o -Pembabel test`, **34 tests passed, 0 failures/errors/skips**, 14:12 CST. A fresh live attempt still requires explicit private credential input.
+The follow-up adds local key-shape validation and whitespace normalization, allowlisted upstream error categories (never raw response messages), and stops remaining hosted calls after the first upstream rejection. The summary separately counts executable reference-cost matches out of three. Non-paid regression: `mvn -B -o -Pembabel test`, **34 tests passed, 0 failures/errors/skips**, 14:12 CST. A fresh live attempt required explicit private credential input (subsequently completed; see below).
+
+
+## 2026-12-29 14:18 CST — actual hosted model comparison (successful)
+
+A fresh, explicitly enabled run of `LivePlannerComparisonIT` completed with **BUILD SUCCESS, exit 0**. Five successful model responses reported `gpt-6-luna`, requested reasoning `low`, reported reasoning `low`, one model call per case. Validity **5/5**; executable reference-cost matches **3/3**. No graph execution, real business operations or external effects were tested by this comparison.
+
+| Fixture | Bounded GOAP | Embabel 1.5.6 | GPT-6 Luna (validated outcome/fixture cost) | LLM input tokens | LLM output tokens | LLM adapter ms |
+|---|---|---|---|---:|---:|---:|
+| diamond | FOUND/6 | FOUND/6 | FOUND/6 | 435 | 64 | 4507.473 |
+| reuse | FOUND/3 | FOUND/3 | FOUND/3 | 435 | 63 | 3337.431 |
+| fallback | FOUND/9 | FOUND/9 | FOUND/9 | 387 | 48 | 994.044 |
+| unreachable | UNREACHABLE/0 | NO_PLAN/0 | UNREACHABLE/0 | 337 | 44 | 991.772 |
+| satisfied | ALREADY_SATISFIED/0 | ALREADY_SATISFIED/0 | ALREADY_SATISFIED/0 | 435 | 41 | 1032.054 |
+
+Total reported usage: **2,029 input + 260 output = 2,289 tokens**, five successful responses. Hosted adapter total elapsed 10.862774 s, single-run median 1.032054 s, range 0.991772–4.507473 s. These usage fields are not a billing statement; no actual charge is asserted. No-plan/already-satisfied correctly produce no actions, not an optimization proof.
+
+Local adapter elapsed samples (each once, ms):
+
+| Fixture | Bounded GOAP | Embabel |
+|---|---:|---:|
+| diamond | 1.620 | 29.474 |
+| reuse | 0.120 | 0.493 |
+| fallback | 0.294 | 0.605 |
+| unreachable | 0.131 | 9.172 |
+| satisfied | 0.054 | 0.100 |
+
+Local single-run medians 0.131 ms and 0.605 ms. Hosted time includes networking/service/model/parse; local timings include JVM cold/warm variation. These are not apples-to-apples pure-search benchmarks, actual business latency, or an LLM/ReAct superiority claim. For the bounded known-fact fixture, deterministic planning remains a sensible default; this one run establishes the hosted direct-planner adapter is workable, not that it should replace GOAP.
