@@ -11,6 +11,7 @@ import io.agentpoc.registry.FixtureRegistry;
 import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.jdbc.core.RowMapper;
 import org.springframework.stereotype.Service;
+import org.springframework.beans.factory.annotation.Value;
 import org.springframework.transaction.support.TransactionTemplate;
 import java.nio.charset.StandardCharsets;
 import java.security.MessageDigest;
@@ -33,9 +34,11 @@ public class TaskService {
     private final GraphService graphs;
     private final ObjectMapper json;
     private final A2ADispatchService a2a;
+    private final boolean managedM1Required;
 
-    public TaskService(JdbcTemplate db, TransactionTemplate tx, FixtureRegistry registry, FixturePolicy policy, GraphService graphs, ObjectMapper json,A2ADispatchService a2a) {
-        this.db = db; this.tx = tx; this.registry = registry; this.policy = policy; this.graphs=graphs; this.json=json; this.a2a=a2a;
+    public TaskService(JdbcTemplate db, TransactionTemplate tx, FixtureRegistry registry, FixturePolicy policy, GraphService graphs, ObjectMapper json,A2ADispatchService a2a,
+                       @Value("${poc.worker-gateway.required:true}") boolean managedM1Required) {
+        this.db = db; this.tx = tx; this.registry = registry; this.policy = policy; this.graphs=graphs; this.json=json; this.a2a=a2a;this.managedM1Required=managedM1Required;
     }
 
     private record TaskRow(TaskView view, String tenant, String caller, String intentHash, String bindingRef) {}
@@ -121,6 +124,12 @@ public class TaskService {
     }
 
     public Optional<Lease> acquire(Principal worker,String profile) {
+        if(managedM1Required&&"m1".equals(profile))throw Failure.forbidden();
+        return acquireFixture(worker,profile);
+    }
+    /** Internal M9 gateway call; transaction joins the gateway's binding transaction. */
+    public Optional<Lease> acquireManagedM1(Principal worker){return acquireFixture(worker,"m1");}
+    private Optional<Lease> acquireFixture(Principal worker,String profile) {
         String binding=switch(profile){
             case "m1" -> FixtureRegistry.BINDING;
             case "graph-v1" -> GraphService.BINDING;
@@ -162,6 +171,13 @@ public class TaskService {
     }
 
     public CompletionReceipt complete(Principal worker,String attemptId,Completion completion) {
+        return complete(worker,attemptId,completion,null);
+    }
+    public CompletionReceipt completeManaged(Principal worker,String attemptId,Completion completion,String registrationId){
+        if(registrationId==null)throw Failure.bad("Worker registration required");
+        return complete(worker,attemptId,completion,registrationId);
+    }
+    private CompletionReceipt complete(Principal worker,String attemptId,Completion completion,String registrationId) {
         if (completion==null || completion.eventId()==null || !KEY.matcher(completion.eventId()).matches()
                 || completion.leaseEpoch()<1 || completion.producerSequence()!=1 || completion.result()==null
                 || completion.result().length()>512) throw Failure.bad("A valid fixture completion envelope is required");
@@ -179,6 +195,8 @@ public class TaskService {
             TaskRow task=load(attempt.taskId(),true);
             if (!worker.tenantId().equals(task.tenant()) || !worker.principalId().equals(attempt.workerId())) throw Failure.missing();
             policy.checkExecution(worker,task.bindingRef());
+            var managed=db.query("SELECT registration_id FROM cp_worker_execution_binding WHERE attempt_id=?",(r,n)->r.getString(1),attemptId);
+            if(managed.isEmpty()?registrationId!=null:!managed.getFirst().equals(registrationId))throw Failure.forbidden();
             String resultHash=hash(completion.a2aReceipt()==null ? completion.result() : completion.result()+"\n"+json.writeValueAsString(completion.a2aReceipt()));
             var prior=db.query("SELECT lease_epoch,producer_seq,result_hash,applied_revision FROM cp_runtime_event WHERE attempt_id=? AND event_id=?",
                 (r,n)->new AppliedEvent(r.getLong(1),r.getLong(2),r.getString(3),r.getLong(4)),attemptId,completion.eventId());
@@ -188,6 +206,13 @@ public class TaskService {
                     throw Failure.conflict("Event identity reused with different contents");
                 return new CompletionReceipt(attempt.taskId(),attemptId,applied.revision(),true);
             }
+            // A managed registration must also be live/current at intake. Exact historical event replay above is read-only.
+            if(registrationId!=null&&!Boolean.TRUE.equals(db.queryForObject("""
+                SELECT EXISTS(SELECT 1 FROM cp_worker_registration r JOIN cp_worker_slot s
+                  ON r.tenant_id=s.tenant_id AND r.worker_id=s.worker_id
+                  WHERE r.registration_id=? AND r.tenant_id=? AND r.worker_id=?
+                    AND s.current_registration_id=r.registration_id AND r.expires_at>clock_timestamp())
+                """,Boolean.class,registrationId,worker.tenantId(),worker.principalId())))throw Failure.conflict("Worker registration is stale");
             // Never accept a new event from a stale lease. Database clock controls expiry.
             Boolean live=db.queryForObject("SELECT expires_at > clock_timestamp() FROM cp_attempt WHERE attempt_id=?",Boolean.class,attemptId);
             if (!Boolean.TRUE.equals(live) || completion.leaseEpoch()!=attempt.epoch()

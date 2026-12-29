@@ -2,6 +2,9 @@ package io.agentpoc;
 
 import com.jayway.jsonpath.JsonPath;
 import io.agentpoc.domain.Contracts.*;
+import io.agentpoc.worker.WorkerGateway;
+import io.agentpoc.worker.WorkerGateway.*;
+import io.agentpoc.worker.JavaSubprocessRuntime;
 import io.agentpoc.a2a.A2ADispatchService.*;
 import io.agentpoc.a2a.A2AWorkerClient;
 import io.agentpoc.a2a.A2AWorkerClient.RegisteredPeer;
@@ -32,7 +35,8 @@ class PersistedReplayRestartTest {
     private static final String WORKER = "restart-fixture-worker";
     private final HttpClient http = HttpClient.newHttpClient();
 
-    private ConfigurableApplicationContext start(EmbeddedPostgres pg) {
+    private ConfigurableApplicationContext start(EmbeddedPostgres pg) {return start(pg,false);}
+    private ConfigurableApplicationContext start(EmbeddedPostgres pg,boolean managed) {
         return SpringApplication.run(ControlPlaneApplication.class,
             "--server.port=0", "--server.address=127.0.0.1",
             "--spring.main.banner-mode=off",
@@ -40,7 +44,7 @@ class PersistedReplayRestartTest {
             "--spring.datasource.username=postgres", "--spring.datasource.password=",
             "--poc.caller-token=" + CALLER,
             "--poc.other-token=restart-fixture-other",
-            "--poc.worker-token=" + WORKER, "--poc.denied-token=restart-fixture-denied",
+            "--poc.worker-gateway.required="+managed, "--poc.worker-token=" + WORKER, "--poc.denied-token=restart-fixture-denied",
             "--poc.employee-token=restart-fixture-employee","--poc.approver-token=restart-fixture-approver",
             "--poc.worker-b-token=restart-fixture-worker-b");
     }
@@ -266,6 +270,57 @@ class PersistedReplayRestartTest {
                 assertThat(db.queryForObject("SELECT count(*) FROM cp_agent_message",Long.class)).isEqualTo(1);
                 assertThat(db.queryForObject("SELECT count(*) FROM cp_inbox",Long.class)).isEqualTo(1);
                 assertThat(db.queryForObject("SELECT acknowledged FROM cp_inbox",Boolean.class)).isTrue();
+            }
+        }
+    }
+
+    @Test void managedWorkerSessionWorkspaceAndReceiptSurviveControlPlaneRestart()throws Exception{
+        final String base="/v1/worker-gateway/registrations",workerB="restart-fixture-worker-b";
+        try(var pg=EmbeddedPostgres.builder().start()){
+            Registration a;
+            ManagedLease original;
+            String control;
+            try(var first=start(pg,true)){
+                var json=first.getBean(ObjectMapper.class);
+                var registered=post(first,base,WORKER,new Register("m9-first",WorkerGateway.DIRECT,WorkerGateway.VERSION));
+                assertThat(registered.code()).isEqualTo(200);a=json.readValue(registered.body(),Registration.class);
+                var submitted=post(first,"/v1/tasks",CALLER,new CreateTask("cap.validate-artifact","1.0.0","artifact://sample@v1","m9-restart"));
+                control=submitted.field("$.task.controlTaskId");
+                var response=post(first,base+"/"+a.registrationId()+"/leases:acquire",WORKER,new Claim("m9-initial"));
+                assertThat(response.code()).isEqualTo(200);original=json.readValue(response.body(),ManagedLease.class);
+                assertThat(original.lease().controlTaskId()).isEqualTo(control);
+                first.getBean(JdbcTemplate.class).update("UPDATE cp_worker_registration SET expires_at=clock_timestamp()-interval '1 second' WHERE registration_id=?",a.registrationId());
+            }
+            Registration b;ManagedLease recovered;Completion finished;
+            try(var restarted=start(pg,true)){
+                var json=restarted.getBean(ObjectMapper.class);
+                assertThat(post(restarted,base+"/"+a.registrationId()+":heartbeat",WORKER,new Heartbeat(1)).code()).isEqualTo(409);
+                var registered=post(restarted,base,workerB,new Register("m9-second",WorkerGateway.PROCESS,WorkerGateway.VERSION));
+                assertThat(registered.code()).isEqualTo(200);b=json.readValue(registered.body(),Registration.class);
+                var rebound=post(restarted,base+"/"+b.registrationId()+"/leases:reclaim",workerB,
+                    new Reclaim("m9-recover",original.lease().attemptId(),original.lease().leaseEpoch()));
+                assertThat(rebound.code()).isEqualTo(200);recovered=json.readValue(rebound.body(),ManagedLease.class);
+                assertThat(recovered.binding().sessionId()).isEqualTo(original.binding().sessionId());
+                assertThat(recovered.binding().workspaceId()).isEqualTo(original.binding().workspaceId());
+                assertThat(recovered.lease().controlTaskId()).isEqualTo(control);assertThat(recovered.lease().leaseEpoch()).isEqualTo(2);
+                finished=new JavaSubprocessRuntime().execute(recovered);
+                assertThat(post(restarted,base+"/"+b.registrationId()+"/leases/"+recovered.lease().attemptId()+"/events",workerB,finished)
+                    .field("$.taskRevision")).isEqualTo("4");
+                restarted.getBean(JdbcTemplate.class).update("UPDATE cp_worker_registration SET expires_at=clock_timestamp()-interval '1 second' WHERE registration_id=?",b.registrationId());
+            }
+            try(var restarted=start(pg,true)){
+                assertThat(post(restarted,base+"/"+b.registrationId()+"/leases/"+recovered.lease().attemptId()+"/events",workerB,finished)
+                    .field("$.replayed")).isEqualTo("true");
+                assertThat(request(restarted,"GET","/v1/tasks/"+control,CALLER,null).field("$.status")).isEqualTo("COMPLETED");
+                var db=restarted.getBean(JdbcTemplate.class);
+                assertThat(db.queryForObject("SELECT count(*) FROM cp_task",Long.class)).isEqualTo(1);
+                assertThat(db.queryForObject("SELECT count(*) FROM cp_attempt",Long.class)).isEqualTo(2);
+                assertThat(db.queryForObject("SELECT count(*) FROM cp_worker_registration",Long.class)).isEqualTo(2);
+                assertThat(db.queryForObject("SELECT count(*) FROM cp_worker_execution_binding",Long.class)).isEqualTo(2);
+                assertThat(db.queryForObject("SELECT count(*) FROM cp_runtime_session",Long.class)).isEqualTo(1);
+                assertThat(db.queryForObject("SELECT count(*) FROM cp_workspace",Long.class)).isEqualTo(1);
+                assertThat(db.queryForObject("SELECT count(*) FROM cp_artifact",Long.class)).isEqualTo(1);
+                assertThat(db.queryForObject("SELECT count(*) FROM cp_inbox",Long.class)).isEqualTo(1);
             }
         }
     }

@@ -62,7 +62,7 @@ public class AgentMessageGateway {
     private static String eventState(String type){
         return switch(type){
             case "TaskAccepted" -> "ACCEPTED";
-            case "AttemptStarted","GraphStarted" -> "RUNNING";
+            case "AttemptStarted","GraphStarted","WorkerRebound" -> "RUNNING";
             case "TaskCompleted" -> "COMPLETED";
             default -> throw new IllegalStateException("Unsupported event in inbound fixture: "+type);
         };

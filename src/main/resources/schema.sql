@@ -318,3 +318,60 @@ CREATE TABLE IF NOT EXISTS cp_agent_message (
     accepted_at timestamptz NOT NULL DEFAULT clock_timestamp(),
     PRIMARY KEY(tenant_id,caller_id,message_id)
 );
+
+-- M9: registered Worker identity/connection generations, independent of business principals.
+CREATE TABLE IF NOT EXISTS cp_worker_slot (
+    tenant_id text NOT NULL,
+    worker_id text NOT NULL,
+    current_registration_id text,
+    PRIMARY KEY(tenant_id,worker_id)
+);
+CREATE TABLE IF NOT EXISTS cp_worker_registration (
+    registration_id text PRIMARY KEY,
+    tenant_id text NOT NULL,
+    worker_id text NOT NULL,
+    generation bigint NOT NULL CHECK(generation>0),
+    instance_key text NOT NULL,
+    runtime_kind text NOT NULL CHECK(runtime_kind IN ('IN_PROCESS_TOOL','JAVA_SUBPROCESS')),
+    runtime_version text NOT NULL,
+    heartbeat_seq bigint NOT NULL DEFAULT 0 CHECK(heartbeat_seq>=0),
+    expires_at timestamptz NOT NULL,
+    UNIQUE(tenant_id,worker_id,generation),
+    UNIQUE(tenant_id,worker_id,instance_key),
+    FOREIGN KEY(tenant_id,worker_id) REFERENCES cp_worker_slot(tenant_id,worker_id)
+);
+-- The current head must be a registration of the same authenticated worker slot.
+CREATE UNIQUE INDEX IF NOT EXISTS cp_worker_registration_scope ON cp_worker_registration(tenant_id,worker_id,registration_id);
+ALTER TABLE cp_worker_slot DROP CONSTRAINT IF EXISTS cp_worker_current_registration_fk;
+ALTER TABLE cp_worker_slot ADD CONSTRAINT cp_worker_current_registration_fk FOREIGN KEY(tenant_id,worker_id,current_registration_id)
+ REFERENCES cp_worker_registration(tenant_id,worker_id,registration_id);
+-- A Workspace is a scoped logical reference, not a per-Session filesystem copy.
+CREATE TABLE IF NOT EXISTS cp_workspace (
+    workspace_id text PRIMARY KEY,
+    tenant_id text NOT NULL,
+    owner_principal_id text NOT NULL,
+    seed_artifact_ref text NOT NULL,
+    access_mode text NOT NULL CHECK(access_mode='READ_ONLY'),
+    UNIQUE(tenant_id,owner_principal_id,seed_artifact_ref)
+);
+CREATE TABLE IF NOT EXISTS cp_runtime_session (
+    session_id text PRIMARY KEY,
+    control_task_id text NOT NULL UNIQUE REFERENCES cp_task(control_task_id),
+    workspace_id text NOT NULL REFERENCES cp_workspace(workspace_id),
+    context_format text NOT NULL CHECK(context_format='fixture-input-v1')
+);
+CREATE TABLE IF NOT EXISTS cp_worker_execution_binding (
+    binding_id text PRIMARY KEY,
+    attempt_id text NOT NULL UNIQUE REFERENCES cp_attempt(attempt_id),
+    registration_id text NOT NULL REFERENCES cp_worker_registration(registration_id),
+    session_id text NOT NULL REFERENCES cp_runtime_session(session_id),
+    claim_key text NOT NULL,
+    previous_attempt_id text UNIQUE REFERENCES cp_attempt(attempt_id),
+    runtime_profile text NOT NULL CHECK(runtime_profile='read-only-validation@1'),
+    runtime_kind text NOT NULL,
+    runtime_version text NOT NULL,
+    recovery_mode text NOT NULL CHECK(recovery_mode IN ('FRESH','REBUILD_FROM_IMMUTABLE_INPUT')),
+    heartbeat_seq bigint NOT NULL DEFAULT 0 CHECK(heartbeat_seq>=0),
+    UNIQUE(registration_id,claim_key)
+);
+CREATE INDEX IF NOT EXISTS cp_worker_binding_registration ON cp_worker_execution_binding(registration_id);
