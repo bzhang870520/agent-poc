@@ -621,6 +621,13 @@ class PersistedReplayRestartTest {
                 assertThat(db.queryForObject("SELECT count(*) FROM cp_workspace_stage_gc WHERE grant_id=?",Long.class,grantId)).isEqualTo(1);
                 assertThat(request(third,"GET","/v1/tasks/"+staleTask+"/lifecycle-finding",CALLER,null).field("$.state")).isEqualTo("ACTIVE");
                 assertThat(third.getBean(LifecycleSweepService.class).sweepOnce().reclaimedStages()).isZero();
+                String terminalTask=db.queryForObject("SELECT control_task_id FROM cp_workspace_write_grant WHERE grant_id=?",String.class,grantId);
+                var trace=request(third,"GET","/v1/tasks/"+terminalTask+"/trace",CALLER,null);
+                assertThat(trace.code()).withFailMessage(trace.body()).isEqualTo(200);
+                assertThat(trace.field("$.sections.stageGcReceipts[0].grant_id")).isEqualTo(grantId);
+                assertThat(trace.field("$.sections.terminations[0].terminal_status")).isEqualTo("CANCELED");
+                assertThat(trace.body()).doesNotContain("old orphan bytes");
+
             }
         }
     }
