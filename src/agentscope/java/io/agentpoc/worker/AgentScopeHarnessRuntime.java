@@ -26,6 +26,7 @@ public final class AgentScopeHarnessRuntime implements RuntimeAdapter {
     @Override public String runGraph(ManagedLease managed)throws IOException{return runWithEvidence(managed).result();}
     public Evidence runWithEvidence(ManagedLease managed)throws IOException{
         var lease=managed.lease();var binding=managed.binding();
+        if(CheckpointContract.RESUME.equals(binding.recoveryMode()))throw new IOException("Selected native checkpoint requires the checkpoint-aware runtime");
         if(!WorkerGateway.HARNESS.equals(binding.runtimeKind())||!WorkerGateway.HARNESS_VERSION.equals(binding.runtimeVersion())||
             !WorkerGateway.LOCAL_GRAPH.equals(binding.runtimeProfile())||!"GENERAL_AGENT".equals(binding.workerType())||
             !FixtureRegistry.VERSION.equals(lease.capabilityVersion())||!"READ_ONLY".equals(binding.workspaceAccess())||

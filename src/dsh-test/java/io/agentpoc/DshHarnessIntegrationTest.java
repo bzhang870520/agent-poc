@@ -3,7 +3,9 @@ package io.agentpoc;
 import com.jayway.jsonpath.JsonPath;
 import io.agentpoc.domain.Contracts.Completion;
 import io.agentpoc.graph.GraphService;
-import io.agentpoc.worker.AgentScopeHarnessRuntime;
+import io.agentpoc.worker.AgentScopeCheckpointRuntime;
+import io.agentpoc.worker.CheckpointContract;
+import io.agentpoc.worker.CheckpointContract.*;
 import io.agentpoc.worker.DshHarnessRuntime;
 import io.agentpoc.worker.WorkerGateway;
 import io.agentpoc.worker.WorkerGateway.*;
@@ -57,7 +59,12 @@ class DshHarnessIntegrationTest {
             assertThat(call(ctx,"POST",BASE+"/"+dshReg.registrationId()+"/leases:acquire",DSH_WORKER,new Claim("remote-denied",WorkerGateway.REMOTE_GRAPH)).status()).isEqualTo(403);
             var original=read(ctx,call(ctx,"POST",BASE+"/"+javaReg.registrationId()+"/leases:acquire",JAVA_WORKER,new Claim("first",WorkerGateway.LOCAL_GRAPH)),ManagedLease.class);
             assertThat(original.lease().capabilityId()).isEqualTo(GraphService.PREPARE);
-            var j=new AgentScopeHarnessRuntime().runWithEvidence(original);
+            var j=new AgentScopeCheckpointRuntime(ctx.getBean(ObjectMapper.class)).checkpoint(original);
+            String oldCheckpoint=BASE+"/"+javaReg.registrationId()+"/leases/"+original.lease().attemptId()+"/checkpoint";
+            var publication=new Publish(original.lease().leaseEpoch(),original.binding().workspaceRevision(),
+                CheckpointContract.FORMAT,j.contentDigest(),j.contentBase64());
+            var checkpoint=read(ctx,call(ctx,"POST",oldCheckpoint,JAVA_WORKER,publication),Descriptor.class);
+            assertThat(checkpoint.runtimeKind()).isEqualTo(WorkerGateway.HARNESS);
             assertThat(j.modelCalls()).isEqualTo(2);assertThat(j.toolCalls()).isEqualTo(1);
             Completion prior=new Completion("runtime-"+original.lease().attemptId(),original.lease().leaseEpoch(),1,j.result(),null);
             JdbcTemplate db=ctx.getBean(JdbcTemplate.class);
@@ -66,6 +73,10 @@ class DshHarnessIntegrationTest {
                 new Reclaim("cross-runtime-rebuild",original.lease().attemptId(),original.lease().leaseEpoch())),ManagedLease.class);
             assertThat(replacement.binding().runtimeKind()).isEqualTo(WorkerGateway.DSH);
             assertThat(replacement.binding().recoveryMode()).isEqualTo("REBUILD_FROM_IMMUTABLE_INPUT");
+            assertThat(replacement.binding().resumeCheckpoint()).isNull();
+            // Original registration is still live, but its execution lease has been fenced.
+            assertThat(call(ctx,"POST",oldCheckpoint,JAVA_WORKER,publication).status()).isEqualTo(409);
+            assertThat(call(ctx,"GET",BASE+"/"+dshReg.registrationId()+"/leases/"+replacement.lease().attemptId()+"/checkpoint?leaseEpoch=2",DSH_WORKER,null).status()).isEqualTo(409);
             assertThat(replacement.binding().sessionId()).isEqualTo(original.binding().sessionId());
             assertThat(replacement.binding().workspaceId()).isEqualTo(original.binding().workspaceId());
             assertThat(replacement.lease().controlTaskId()).isEqualTo(original.lease().controlTaskId());
@@ -75,7 +86,7 @@ class DshHarnessIntegrationTest {
             var d=dsh.runWithEvidence(replacement);
             assertThat(d.modelCalls()).isEqualTo(j.modelCalls());assertThat(d.toolCalls()).isEqualTo(j.toolCalls());
             assertThat(d.sessionToolCalls()).isEqualTo(1);assertThat(d.sessionToolResults()).isEqualTo(1);
-            assertThat(d.sessionId()).isEqualTo(j.sessionId());assertThat(d.result()).isEqualTo(j.result());
+            assertThat(d.sessionId()).isEqualTo(original.binding().sessionId());assertThat(d.result()).isEqualTo(j.result());
             assertThat(d.turnEndReason()).isEqualTo("completed");
             var done=new Completion("runtime-"+replacement.lease().attemptId(),replacement.lease().leaseEpoch(),1,d.result(),null);
             assertThat(call(ctx,"POST",BASE+"/"+javaReg.registrationId()+"/leases/"+original.lease().attemptId()+"/events",JAVA_WORKER,prior).status()).isEqualTo(409);
@@ -89,7 +100,7 @@ class DshHarnessIntegrationTest {
             assertThat(db.queryForObject("SELECT context_format FROM cp_runtime_session",String.class)).isEqualTo("fixture-input-v1");
             assertThat(db.queryForObject("SELECT count(*) FROM cp_inbox",Long.class)).isEqualTo(1);
             assertThat(db.queryForObject("SELECT contents FROM cp_artifact WHERE control_task_id=?",String.class,root)).isEqualTo("prepared:artifact://sample@v1");
-            System.out.println("M11 runtime comparison: AgentScope scriptedModelCalls="+j.modelCalls()+", toolCalls="+j.toolCalls()+
+            System.out.println("M12 cross-format comparison (AgentScope native checkpoint not imported by DSH): AgentScope scriptedModelCalls="+j.modelCalls()+", toolCalls="+j.toolCalls()+
                 "; DSH scriptedModelCalls="+d.modelCalls()+", toolCalls="+d.toolCalls()+", eventCount="+d.sessionEventCount()+
                 "; same immutable result and logical session/workspace; no real model calls.");
         }
