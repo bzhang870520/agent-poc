@@ -486,3 +486,28 @@ CREATE TABLE IF NOT EXISTS cp_task_termination (
     canceled_children integer NOT NULL CHECK(canceled_children>=0),
     recorded_at timestamptz NOT NULL DEFAULT clock_timestamp()
 );
+
+-- M16: durable observations, not Task transitions; immutable tombstone for safely discarded stage bytes.
+CREATE TABLE IF NOT EXISTS cp_lifecycle_finding (
+    control_task_id text PRIMARY KEY REFERENCES cp_task(control_task_id),
+    attempt_id text REFERENCES cp_attempt(attempt_id),
+    lease_epoch bigint,
+    task_revision bigint NOT NULL CHECK(task_revision>0),
+    classification text NOT NULL CHECK(classification IN ('WORKSPACE_AUTHORITY_LOST','LOCAL_RECOVERY_CANDIDATE',
+      'REMOTE_OBSERVE_CANDIDATE','REMOTE_RECONCILIATION_REQUIRED','GOVERNED_RECONCILIATION_REQUIRED',
+      'GOVERNED_RECOVERY_REVIEW','LEGACY_RECOVERY_REVIEW')),
+    state text NOT NULL CHECK(state IN ('ACTIVE','RESOLVED')),
+    first_observed_at timestamptz NOT NULL DEFAULT clock_timestamp(),
+    last_checked_at timestamptz NOT NULL DEFAULT clock_timestamp(),
+    resolved_at timestamptz
+);
+-- Existing bytes receive the migration-time timestamp, conservatively restarting their grace period.
+ALTER TABLE cp_workspace_stage ADD COLUMN IF NOT EXISTS created_at timestamptz NOT NULL DEFAULT clock_timestamp();
+CREATE TABLE IF NOT EXISTS cp_workspace_stage_gc (
+    grant_id text PRIMARY KEY REFERENCES cp_workspace_write_grant(grant_id),
+    content_digest text NOT NULL,
+    byte_length integer NOT NULL CHECK(byte_length>0),
+    stage_created_at timestamptz NOT NULL,
+    terminal_at timestamptz NOT NULL,
+    reclaimed_at timestamptz NOT NULL DEFAULT clock_timestamp()
+);
