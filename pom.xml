@@ -30,6 +30,28 @@
     </plugin>
   </plugins></build>
   <profiles>
+    <!-- Standalone synthetic executable: isolated embedded PostgreSQL is test-scope only. -->
+    <profile>
+      <id>demo</id>
+      <properties>
+        <poc.demo.scenario>both</poc.demo.scenario>
+        <poc.dsh.node>node</poc.dsh.node>
+      </properties>
+      <build><plugins>
+        <plugin><groupId>org.codehaus.mojo</groupId><artifactId>build-helper-maven-plugin</artifactId><version>3.6.1</version>
+          <executions><execution><id>demo-source</id><phase>generate-test-sources</phase><goals><goal>add-test-source</goal></goals>
+            <configuration><sources><source>src/demo/java</source></sources></configuration></execution></executions>
+        </plugin>
+        <plugin><groupId>org.codehaus.mojo</groupId><artifactId>exec-maven-plugin</artifactId><version>3.5.0</version>
+          <configuration>
+            <executable>${java.home}/bin/java</executable><classpathScope>test</classpathScope>
+            <arguments><argument>-classpath</argument><classpath/>
+              <argument>io.agentpoc.demo.DemoMain</argument><argument>${poc.demo.scenario}</argument>
+              <argument>${poc.dsh.node}</argument></arguments>
+          </configuration>
+        </plugin>
+      </plugins></build>
+    </profile>
     <profile>
       <id>pg14-legacy</id>
       <properties>

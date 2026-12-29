@@ -1,6 +1,6 @@
 # agent-poc
 
-Enterprise Agent control-plane proof of concept. 当前实现 M0/M1/M2/M3/M4/M5/M6/M7/M8/M9/M10/M11/M12/M13/M14/M15/M16/M17/M18（全链路集成与工程化验收），Java + Spring Boot + PostgreSQL。
+Enterprise Agent control-plane proof of concept. 当前实现 M0/M1/M2/M3/M4/M5/M6/M7/M8/M9/M10/M11/M12/M13/M14/M15/M16/M17/M18/M19（独立端到端演示），Java + Spring Boot + PostgreSQL。
 
 - [架构总览](docs/control-plane-v0.1.md)
 - [最小 PoC 范围](docs/integration-review-poc-v0.1.md)
@@ -34,6 +34,19 @@ Enterprise Agent control-plane proof of concept. 当前实现 M0/M1/M2/M3/M4/M5/
 - [M17 Task 审计与一致性链路视图](docs/implementation-m17.md)
 
 - [M18 集成验收、数据库版本与 CI](docs/implementation-m18.md)
+- [M19 独立端到端演示（操作说明与证据）](docs/implementation-m19.md)
+
+### 直接运行 M19（无 API Key）
+
+```bash
+bash scripts/run-demo.sh both
+# 单独运行：a2a（含 503 / Lease 恢复）或 plan（Embabel GOAP）
+```
+
+每条场景使用全新的本地嵌入式 PostgreSQL 与随机 fixture 身份，通过 HTTP 运行
+真实 AgentScope / DSH（脚本模型）、两个 loopback A2A Peer、Task Trace 及独立 Inbox ACK。
+运行成功后打开输出目录中的 `review.html`，也可查看 `receipt.json` / `trace.json`。
+不会连接用户已有数据库、调用真实 LLM 或部署服务。
 
 快速验收（JDK 25、Node 24.22.3+ 同一主版本或兼容版本、Maven、非 root 用户）：
 
