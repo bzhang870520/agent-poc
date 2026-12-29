@@ -53,6 +53,7 @@ class PersistedReplayRestartTest {
         int port = ctx.getEnvironment().getRequiredProperty("local.server.port", Integer.class);
         var builder = HttpRequest.newBuilder(URI.create("http://127.0.0.1:" + port + path))
             .timeout(Duration.ofSeconds(15)).header("Authorization","Bearer " + token);
+        if(path.startsWith("/message:")||path.startsWith("/tasks/"))builder.header("A2A-Version","1.0");
         if (body != null) builder.header("Content-Type","application/json");
         var resp = http.send(builder.method(method, body == null ? HttpRequest.BodyPublishers.noBody()
             : HttpRequest.BodyPublishers.ofString(body)).build(), HttpResponse.BodyHandlers.ofString());
@@ -224,6 +225,49 @@ class PersistedReplayRestartTest {
     private static void respond(com.sun.net.httpserver.HttpExchange x,ObjectMapper json,Object body)throws java.io.IOException{
         var bytes=json.writeValueAsBytes(body);x.getResponseHeaders().set("Content-Type","application/json");
         x.sendResponseHeaders(200,bytes.length);try(var out=x.getResponseBody()){out.write(bytes);}
+    }
+
+    @Test void inboundMessageMappingAndOfflineDeliverySurviveTwoControlPlaneRestarts()throws Exception{
+        try(var pg=EmbeddedPostgres.builder().start()){
+            String protocolTask,context,delivery,control;
+            Lease lease;
+            String message=new ObjectMapper().writeValueAsString(Map.of("message",Map.of("messageId","m8-restart","role","ROLE_USER",
+                "parts",List.of(Map.of("text","artifact://sample@v1"))),"configuration",Map.of("returnImmediately",true)));
+            try(var first=start(pg)){
+                var accepted=request(first,"POST","/message:send",CALLER,message);
+                assertThat(accepted.code()).isEqualTo(200);protocolTask=accepted.field("$.task.id");context=accepted.field("$.task.contextId");
+                var acquired=request(first,"POST","/v1/worker-leases:acquire",WORKER,null);
+                lease=first.getBean(ObjectMapper.class).readValue(acquired.body(),Lease.class);control=lease.controlTaskId();
+                assertThat(protocolTask).isNotEqualTo(control);
+                assertThat(request(first,"GET","/tasks/"+protocolTask,CALLER,null).field("$.status.state")).isEqualTo("TASK_STATE_WORKING");
+            }
+            try(var restarted=start(pg)){
+                var replay=request(restarted,"POST","/message:send",CALLER,message);
+                assertThat(replay.field("$.task.id")).isEqualTo(protocolTask);
+                assertThat(replay.field("$.task.contextId")).isEqualTo(context);
+                assertThat(replay.field("$.task.status.state")).isEqualTo("TASK_STATE_WORKING");
+                assertThat(complete(restarted,lease,new Completion("m8-restart-done",lease.leaseEpoch(),1,"validated:artifact://sample@v1",null)).code()).isEqualTo(200);
+                var d=request(restarted,"GET","/v1/agent-messages/inbox",CALLER,null);
+                delivery=d.field("$[0].deliveryId");
+                assertThat(d.field("$[0].a2aTaskId")).isEqualTo(protocolTask);
+                assertThat(d.field("$[0].acknowledged")).isEqualTo("false");
+            }
+            try(var restarted=start(pg)){
+                var task=request(restarted,"GET","/tasks/"+protocolTask,CALLER,null);
+                assertThat(task.field("$.status.state")).isEqualTo("TASK_STATE_COMPLETED");
+                assertThat(task.field("$.artifacts[0].parts[0].text")).isEqualTo("validated:artifact://sample@v1");
+                assertThat(request(restarted,"GET","/v1/agent-messages/inbox",CALLER,null).field("$[0].deliveryId")).isEqualTo(delivery);
+                assertThat(request(restarted,"POST","/v1/agent-messages/inbox/"+delivery+":ack",CALLER,null).field("$.acknowledged")).isEqualTo("true");
+                assertThat(request(restarted,"GET","/v1/agent-messages/inbox",CALLER,null).body()).isEqualTo("[]");
+                assertThat(request(restarted,"POST","/message:send",CALLER,message).field("$.task.id")).isEqualTo(protocolTask);
+                var db=restarted.getBean(JdbcTemplate.class);
+                assertThat(db.queryForObject("SELECT count(*) FROM cp_task",Long.class)).isEqualTo(1);
+                assertThat(db.queryForObject("SELECT count(*) FROM cp_attempt",Long.class)).isEqualTo(1);
+                assertThat(db.queryForObject("SELECT count(*) FROM cp_agent_message",Long.class)).isEqualTo(1);
+                assertThat(db.queryForObject("SELECT count(*) FROM cp_inbox",Long.class)).isEqualTo(1);
+                assertThat(db.queryForObject("SELECT acknowledged FROM cp_inbox",Boolean.class)).isTrue();
+            }
+        }
     }
 
     private Response post(ConfigurableApplicationContext ctx,String path,String token,Object body)throws Exception{

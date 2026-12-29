@@ -57,17 +57,20 @@ public class TaskService {
             return HexFormat.of().formatHex(MessageDigest.getInstance("SHA-256").digest(value.getBytes(StandardCharsets.UTF_8)));
         } catch (java.security.NoSuchAlgorithmException e) { throw new IllegalStateException(e); }
     }
-    private static void validate(CreateTask r) {
+    private static void validate(CreateTask r,boolean gateway) {
         if (r == null || r.requestedCapabilityId() == null || !KEY.matcher(r.requestedCapabilityId()).matches()
                 || r.capabilityVersion() == null || !KEY.matcher(r.capabilityVersion()).matches()
                 || r.inputArtifactRef() == null || !INPUT.matcher(r.inputArtifactRef()).matches()
-                || r.submissionKey() == null || r.submissionKey().startsWith("internal:") || !KEY.matcher(r.submissionKey()).matches()) {
+                || r.submissionKey() == null || (gateway ? !r.submissionKey().startsWith("internal:a2a:") : r.submissionKey().startsWith("internal:")) || !KEY.matcher(r.submissionKey()).matches()) {
             throw Failure.bad("Capability, version, synthetic artifact reference and submission key are required");
         }
     }
 
-    public Admission admit(Principal caller, CreateTask request) {
-        validate(request);
+    public Admission admit(Principal caller, CreateTask request) {return admit(caller,request,false);}
+    /** Internal gateway admission only; external native APIs cannot use the reserved key namespace. */
+    public Admission admitFromGateway(Principal caller,CreateTask request){return admit(caller,request,true);}
+    private Admission admit(Principal caller,CreateTask request,boolean gateway) {
+        validate(request,gateway);
         policy.checkAdmission(caller);
         // Delimiter cannot appear in any validated field. Stable semantic identity independent of delivery.
         String intentHash = hash(request.requestedCapabilityId() + "\n" + request.capabilityVersion() + "\n" + request.inputArtifactRef());

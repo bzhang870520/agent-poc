@@ -26,6 +26,10 @@ import org.springframework.test.context.DynamicPropertyRegistry;
 import org.springframework.test.context.DynamicPropertySource;
 
 import java.io.IOException;
+import java.io.InputStream;
+import java.io.BufferedReader;
+import java.io.InputStreamReader;
+import tools.jackson.databind.JsonNode;
 import java.net.URI;
 import java.net.http.*;
 import java.util.ArrayList;
@@ -225,6 +229,7 @@ class ControlPlaneIntegrationTest {
                 assertThat(x.getRequestMethod()).isEqualTo("POST");
                 assertThat(x.getRequestHeaders().getFirst("A2A-Version")).isEqualTo("1.0");
                 assertThat(input.path("message").path("role").asText()).isEqualTo("ROLE_USER");
+                assertThat(input.path("configuration").path("returnImmediately").asBoolean()).isTrue();
                 sentId=input.path("message").path("messageId").asText();
                 assertThat(sentId).isNotBlank();
                 String prepared=input.path("message").path("parts").get(0).path("text").asText();
@@ -454,6 +459,183 @@ class ControlPlaneIntegrationTest {
             assertThat(count("cp_a2a_dispatch")).isZero();
             assertThat(peer.sends).hasValue(0);
         }
+    }
+
+    private String a2aMessage(String id,String text,boolean immediate){
+        return json.writeValueAsString(Map.of("message",Map.of("messageId",id,"role","ROLE_USER","parts",List.of(Map.of("text",text))),
+            "configuration",Map.of("returnImmediately",immediate,"acceptedOutputModes",List.of("text/plain"))));
+    }
+    private HttpRequest a2aRequest(String method,String path,String token,String body,String version,String accept){
+        var b=HttpRequest.newBuilder(URI.create("http://127.0.0.1:"+port+path)).timeout(java.time.Duration.ofSeconds(25))
+            .header("Accept",accept).header("A2A-Version",version);
+        if(token!=null)b.header("Authorization","Bearer "+token);
+        if(body!=null)b.header("Content-Type","application/json");
+        return b.method(method,body==null?HttpRequest.BodyPublishers.noBody():HttpRequest.BodyPublishers.ofString(body)).build();
+    }
+    private Resp a2a(String method,String path,String token,String body)throws Exception{
+        var r=http.send(a2aRequest(method,path,token,body,"1.0","application/json"),HttpResponse.BodyHandlers.ofString());
+        return new Resp(r.statusCode(),r.body());
+    }
+    private BufferedReader subscribe(String path,String body)throws Exception{
+        var response=http.send(a2aRequest("POST",path,CALLER,body,"1.0","text/event-stream"),HttpResponse.BodyHandlers.ofInputStream());
+        assertThat(response.statusCode()).isEqualTo(200);
+        assertThat(response.headers().firstValue("Content-Type").orElse("")).contains("text/event-stream");
+        return new BufferedReader(new InputStreamReader(response.body(),StandardCharsets.UTF_8));
+    }
+    private JsonNode nextFrame(BufferedReader reader)throws Exception{
+        for(String line;(line=reader.readLine())!=null;)if(line.startsWith("data:"))return json.readTree(line.substring(5).strip());
+        return null;
+    }
+    private Lease claimM1()throws Exception{
+        var a=request("POST","/v1/worker-leases:acquire",WORKER,null);
+        assertThat(a.status()).isEqualTo(200);return json.readValue(a.body(),Lease.class);
+    }
+    private Completion m1Complete(Lease l){
+        return new Completion("event-"+l.attemptId(),l.leaseEpoch(),1,"validated:"+l.inputArtifactRef(),null);
+    }
+
+    @Test void inboundCardConcurrentDedupAndScopedProtocolIdentity()throws Exception{
+        var card=request("GET","/.well-known/agent-card.json",null,null);
+        assertThat(card.status()).isEqualTo(200);
+        assertThat(card.field("$.supportedInterfaces[0].url")).isEqualTo("http://127.0.0.1:"+port);
+        assertThat(card.field("$.supportedInterfaces[0].protocolVersion")).isEqualTo("1.0");
+        assertThat(card.field("$.capabilities.streaming")).isEqualTo("true");
+        assertThat(card.field("$.securityRequirements[0].schemes.fixtureBearer.list")).isEqualTo("[]");
+        String msg=a2aMessage("inbound-1","artifact://sample@v1",true);
+        var invalid=http.send(a2aRequest("POST","/message:send",CALLER,msg,"0.3","application/json"),HttpResponse.BodyHandlers.ofString());
+        assertThat(invalid.statusCode()).isEqualTo(400);
+        assertThat(JsonPath.read(invalid.body(),"$.error.details[0].reason").toString()).isEqualTo("VERSION_NOT_SUPPORTED");
+        assertThat(a2a("POST","/message:send",WORKER,msg).status()).isEqualTo(403);
+        assertThat(a2a("POST","/message:send",DENIED,msg).status()).isEqualTo(403);
+        var go=new CountDownLatch(1);String taskId;
+        try(var pool=Executors.newFixedThreadPool(5)){
+            var futures=new ArrayList<Future<Resp>>();
+            for(int i=0;i<5;i++)futures.add(pool.submit(()->{go.await();return a2a("POST","/message:send",CALLER,msg);}));
+            go.countDown();
+            var responses=new ArrayList<Resp>();for(var f:futures)responses.add(f.get(25,TimeUnit.SECONDS));
+            assertThat(responses).allMatch(x->x.status()==200);
+            assertThat(responses.stream().map(x->x.field("$.task.id")).distinct()).hasSize(1);
+            assertThat(responses.stream().map(x->x.field("$.task.contextId")).distinct()).hasSize(1);
+            taskId=responses.getFirst().field("$.task.id");
+        }
+        assertThat(count("cp_task")).isEqualTo(1);assertThat(count("cp_dispatch")).isEqualTo(1);
+        assertThat(count("cp_agent_message")).isEqualTo(1);
+        String control=db.queryForObject("SELECT control_task_id FROM cp_agent_message",String.class);
+        assertThat(taskId).isNotEqualTo(control);
+        assertThat(a2a("GET","/tasks/"+control,CALLER,null).status()).isEqualTo(404);
+        assertThat(a2a("GET","/tasks/"+taskId,OTHER,null).status()).isEqualTo(404);
+        assertThat(a2a("GET","/tasks/"+taskId+"?historyLength=0",CALLER,null).field("$.history")).isEqualTo("[]");
+        assertThat(a2a("GET","/tasks/"+taskId,CALLER,null).field("$.history[0].messageId")).isEqualTo("inbound-1");
+        assertThat(a2a("POST","/message:send",CALLER,a2aMessage("inbound-1","artifact://changed@v1",true)).status()).isEqualTo(400);
+        assertThat(a2a("POST","/message:send",CALLER,a2aMessage("inbound-1","graph artifact://sample@v1",true)).status()).isEqualTo(400);
+        String wrongContext=json.writeValueAsString(Map.of("message",Map.of("messageId","continuation-1","role","ROLE_USER",
+            "taskId",taskId,"contextId","wrong-context","parts",List.of(Map.of("text","artifact://sample@v1")))));
+        assertThat(a2a("POST","/message:send",CALLER,wrongContext).status()).isEqualTo(400);
+        assertThat(a2a("POST","/message:send",CALLER,wrongContext.replace(taskId,"nonexistent-task")).status()).isEqualTo(404);
+        var contextOnly=json.writeValueAsString(Map.of("message",Map.of("messageId","continuation-2","role","ROLE_USER",
+            "contextId","unknown-context","parts",List.of(Map.of("text","artifact://sample@v1")))));
+        assertThat(a2a("POST","/message:send",CALLER,contextOnly).status()).isEqualTo(400);
+        assertThat(count("cp_agent_message")).isEqualTo(1);assertThat(count("cp_dispatch")).isEqualTo(1);
+        assertThat(count("cp_attempt")).isZero();assertThat(count("cp_inbox")).isZero();
+        assertThat(count("cp_task")).isEqualTo(1);
+        assertThat(request("POST","/v1/tasks",CALLER,submission("internal:a2a:"+GraphService.hash("inbound-1"),"artifact://sample@v1")).status()).isEqualTo(400);
+        assertThat(a2a("POST","/message:send",OTHER,msg).field("$.task.id")).isNotEqualTo(taskId);
+        assertThat(count("cp_agent_message")).isEqualTo(2);
+    }
+
+    @Test @Timeout(30) void subscribeSnapshotThenCatchupAndIndependentInboxAck()throws Exception{
+        String id=a2a("POST","/message:send",CALLER,a2aMessage("subscribe","artifact://sample@v1",true)).field("$.task.id");
+        try(var stream=subscribe("/tasks/"+id+":subscribe",null)){
+            JsonNode first=nextFrame(stream);
+            assertThat(first.path("task").path("status").path("state").asText()).isEqualTo("TASK_STATE_SUBMITTED");
+            // Both transactions can commit before poll reads; source revisions must not be collapsed.
+            var lease=claimM1();assertThat(finish(lease,m1Complete(lease)).status()).isEqualTo(200);
+            var working=nextFrame(stream);var artifact=nextFrame(stream);var done=nextFrame(stream);
+            assertThat(working.path("statusUpdate").path("status").path("state").asText()).isEqualTo("TASK_STATE_WORKING");
+            assertThat(artifact.path("artifactUpdate").path("artifact").path("parts").get(0).path("text").asText()).isEqualTo("validated:artifact://sample@v1");
+            assertThat(done.path("statusUpdate").path("status").path("state").asText()).isEqualTo("TASK_STATE_COMPLETED");
+            assertThat(done.path("statusUpdate").path("taskId").asText()).isEqualTo(id);
+            assertThat(nextFrame(stream)).isNull();
+        }
+        assertThat(a2a("GET","/tasks/"+id,CALLER,null).field("$.status.state")).isEqualTo("TASK_STATE_COMPLETED");
+        var rejected=http.send(a2aRequest("POST","/tasks/"+id+":subscribe",CALLER,null,"1.0","text/event-stream"),HttpResponse.BodyHandlers.ofString());
+        assertThat(rejected.statusCode()).isEqualTo(400);
+        assertThat(JsonPath.read(rejected.body(),"$.error.details[0].reason").toString()).isEqualTo("UNSUPPORTED_OPERATION");
+        var inbox=request("GET","/v1/agent-messages/inbox",CALLER,null);
+        String delivery=inbox.field("$[0].deliveryId");
+        assertThat(inbox.field("$[0].a2aTaskId")).isEqualTo(id);
+        assertThat(inbox.field("$[0].acknowledged")).isEqualTo("false");
+        assertThat(request("GET","/v1/agent-messages/inbox",OTHER,null).body()).isEqualTo("[]");
+        assertThat(request("POST","/v1/agent-messages/inbox/"+delivery+":ack",OTHER,null).status()).isEqualTo(404);
+        assertThat(request("POST","/v1/agent-messages/inbox/"+delivery+":ack",CALLER,null).field("$.acknowledged")).isEqualTo("true");
+        assertThat(request("POST","/v1/agent-messages/inbox/"+delivery+":ack",CALLER,null).field("$.deliveryId")).isEqualTo(delivery);
+        assertThat(request("GET","/v1/agent-messages/inbox",CALLER,null).body()).isEqualTo("[]");
+        assertThat(request("GET","/v1/agent-messages/inbox?unacknowledgedOnly=false",CALLER,null).field("$[0].acknowledged")).isEqualTo("true");
+        assertThat(count("cp_inbox")).isEqualTo(1);assertThat(count("cp_task")).isEqualTo(1);assertThat(count("cp_attempt")).isEqualTo(1);
+    }
+
+    @Test @Timeout(30) void disconnectedStreamResumesFromCurrentSnapshotWithoutNewTask()throws Exception{
+        String message=a2aMessage("disconnect","artifact://sample@v1",true);
+        String id;
+        try(var initial=subscribe("/message:stream",message)){
+            var first=nextFrame(initial);id=first.path("task").path("id").asText();
+            assertThat(first.path("task").path("status").path("state").asText()).isEqualTo("TASK_STATE_SUBMITTED");
+        }
+        var lease=claimM1();
+        try(var resumed=subscribe("/tasks/"+id+":subscribe",null)){
+            var first=nextFrame(resumed);
+            assertThat(first.path("task").path("status").path("state").asText()).isEqualTo("TASK_STATE_WORKING");
+            assertThat(first.path("task").path("id").asText()).isEqualTo(id);
+            assertThat(finish(lease,m1Complete(lease)).status()).isEqualTo(200);
+            assertThat(nextFrame(resumed).has("artifactUpdate")).isTrue();
+            assertThat(nextFrame(resumed).path("statusUpdate").path("status").path("state").asText()).isEqualTo("TASK_STATE_COMPLETED");
+        }
+        assertThat(a2a("POST","/message:send",CALLER,message).field("$.task.id")).isEqualTo(id);
+        try(var completedReplay=subscribe("/message:stream",message)){
+            var terminal=nextFrame(completedReplay);
+            assertThat(terminal.path("task").path("id").asText()).isEqualTo(id);
+            assertThat(terminal.path("task").path("status").path("state").asText()).isEqualTo("TASK_STATE_COMPLETED");
+            assertThat(nextFrame(completedReplay)).isNull();
+        }
+        assertThat(count("cp_task")).isEqualTo(1);assertThat(count("cp_attempt")).isEqualTo(1);assertThat(count("cp_inbox")).isEqualTo(1);
+    }
+
+    @Test @Timeout(30) void blockingSendWaitsForWorkerAndReturnsTerminalArtifact()throws Exception{
+        try(var pool=Executors.newSingleThreadExecutor()){
+            String defaultBlocking=json.writeValueAsString(Map.of("message",Map.of("messageId","blocking","role","ROLE_USER",
+                "parts",List.of(Map.of("text","artifact://sample@v1")))));
+            var call=pool.submit(()->a2a("POST","/message:send",CALLER,defaultBlocking));
+            for(int i=0;i<100&&count("cp_agent_message")==0;i++)Thread.sleep(20);
+            assertThat(count("cp_agent_message")).isEqualTo(1);
+            assertThat(call.isDone()).isFalse();
+            var lease=claimM1();assertThat(finish(lease,m1Complete(lease)).status()).isEqualTo(200);
+            var result=call.get(20,TimeUnit.SECONDS);
+            assertThat(result.status()).isEqualTo(200);assertThat(result.field("$.task.status.state")).isEqualTo("TASK_STATE_COMPLETED");
+            assertThat(result.field("$.task.artifacts[0].parts[0].text")).isEqualTo("validated:artifact://sample@v1");
+        }
+    }
+
+    @Test @Timeout(40) void inboundGraphProjectsOnlyRootThroughRealOutboundA2aWorkers()throws Exception{
+        String id=a2a("POST","/message:send",CALLER,a2aMessage("inbound-graph","graph artifact://sample@v1",true)).field("$.task.id");
+        assertThat(count("cp_graph")).isEqualTo(1);
+        try(var stream=subscribe("/tasks/"+id+":subscribe",null);var a=new Peer(true);var b=new Peer(false)){
+            var first=nextFrame(stream);assertThat(first.path("task").path("status").path("state").asText()).isEqualTo("TASK_STATE_WORKING");
+            var prep=claim();assertThat(finish(prep,local(prep)).status()).isEqualTo(200);
+            var l=claim();var r=claim();var analysis=l.capabilityId().equals(GraphService.ANALYZE)?l:r;var validation=analysis==l?r:l;
+            var client=new A2AWorkerClient(json,URI.create("http://127.0.0.1:"+port),WORKER);
+            assertThat(finish(analysis,client.execute(analysis,a.registration())).status()).isEqualTo(200);
+            assertThat(finish(validation,client.execute(validation,b.registration())).status()).isEqualTo(200);
+            assertThat(count("cp_inbox")).isZero();
+            var join=claim();assertThat(finish(join,local(join)).status()).isEqualTo(200);
+            var artifact=nextFrame(stream);assertThat(artifact.path("artifactUpdate").path("taskId").asText()).isEqualTo(id);
+            assertThat(artifact.path("artifactUpdate").path("artifact").path("parts").get(0).path("text").asText()).startsWith("combined:");
+            assertThat(nextFrame(stream).path("statusUpdate").path("status").path("state").asText()).isEqualTo("TASK_STATE_COMPLETED");
+            assertThat(nextFrame(stream)).isNull();
+            assertThat(a.sends).hasValue(1);assertThat(b.sends).hasValue(1);
+        }
+        assertThat(count("cp_task")).isEqualTo(5);assertThat(count("cp_attempt")).isEqualTo(4);
+        assertThat(count("cp_agent_message")).isEqualTo(1);assertThat(count("cp_inbox")).isEqualTo(1);
+        assertThat(count("cp_a2a_interaction")).isEqualTo(2);
     }
 
     private Resp propose(String goal,String seed,List<Map<String,Object>> evidence,String token)throws Exception{

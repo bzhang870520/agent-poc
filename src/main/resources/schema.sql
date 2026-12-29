@@ -303,3 +303,18 @@ CREATE TABLE IF NOT EXISTS cp_a2a_observation (
     observed_at timestamptz NOT NULL DEFAULT clock_timestamp(),
     PRIMARY KEY(control_task_id,revision)
 );
+
+-- M8 durable inbound Agent Message Gateway. A2A IDs are a protocol projection, not Task or Session IDs.
+CREATE TABLE IF NOT EXISTS cp_agent_message (
+    tenant_id text NOT NULL,
+    caller_id text NOT NULL,
+    message_id text NOT NULL,
+    intent_digest text NOT NULL,
+    message_text text NOT NULL,
+    skill_id text NOT NULL CHECK(skill_id IN ('validate-artifact','analyze-and-validate')),
+    a2a_task_id text NOT NULL UNIQUE,
+    a2a_context_id text NOT NULL UNIQUE,
+    control_task_id text NOT NULL UNIQUE REFERENCES cp_task(control_task_id),
+    accepted_at timestamptz NOT NULL DEFAULT clock_timestamp(),
+    PRIMARY KEY(tenant_id,caller_id,message_id)
+);
