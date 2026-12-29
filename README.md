@@ -1,6 +1,6 @@
 # agent-poc
 
-Enterprise Agent control-plane proof of concept. 当前实现 M0/M1/M2/M3/M4/M5/M6/M7/M8/M9/M10/M11/M12/M13/M14/M15/M16/M17（统一 Task 审计链路），Java + Spring Boot + PostgreSQL。
+Enterprise Agent control-plane proof of concept. 当前实现 M0/M1/M2/M3/M4/M5/M6/M7/M8/M9/M10/M11/M12/M13/M14/M15/M16/M17/M18（全链路集成与工程化验收），Java + Spring Boot + PostgreSQL。
 
 - [架构总览](docs/control-plane-v0.1.md)
 - [最小 PoC 范围](docs/integration-review-poc-v0.1.md)
@@ -32,5 +32,14 @@ Enterprise Agent control-plane proof of concept. 当前实现 M0/M1/M2/M3/M4/M5/
 - [M16 生命周期巡检、恢复候选及引用感知 GC](docs/implementation-m16.md)
 
 - [M17 Task 审计与一致性链路视图](docs/implementation-m17.md)
+
+- [M18 集成验收、数据库版本与 CI](docs/implementation-m18.md)
+
+快速验收（JDK 25、Node 24.22.3+ 同一主版本或兼容版本、Maven、非 root 用户）：
+
+```bash
+bash scripts/verify-poc.sh pg18
+bash scripts/verify-poc.sh pg14-legacy  # 旧版兼容性回归，不用于新部署
+```
 
 本项目使用完全合成数据和 fixture 身份，不可直接用于生产。

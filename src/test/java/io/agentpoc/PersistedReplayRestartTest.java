@@ -11,6 +11,8 @@ import io.agentpoc.task.TaskLifecycleService.*;
 import io.agentpoc.lifecycle.LifecycleSweepService;
 import io.agentpoc.worker.WorkspaceFileLayer;
 import io.agentpoc.worker.JavaSubprocessRuntime;
+import io.agentpoc.worker.InProcessToolRuntime;
+import org.junit.jupiter.api.Timeout;
 import io.agentpoc.a2a.A2ADispatchService.*;
 import io.agentpoc.a2a.A2AWorkerClient;
 import io.agentpoc.a2a.A2AWorkerClient.RegisteredPeer;
@@ -52,7 +54,8 @@ class PersistedReplayRestartTest {
             "--poc.other-token=restart-fixture-other",
             "--poc.worker-gateway.required="+managed, "--poc.worker-token=" + WORKER, "--poc.denied-token=restart-fixture-denied",
             "--poc.employee-token=restart-fixture-employee","--poc.approver-token=restart-fixture-approver",
-            "--poc.worker-b-token=restart-fixture-worker-b");
+            "--poc.worker-b-token=restart-fixture-worker-b", "--poc.worker-remote-token=restart-fixture-remote",
+            "--poc.openai.enabled=false");
     }
 
     record Response(int code, String body) {
@@ -327,6 +330,169 @@ class PersistedReplayRestartTest {
                 assertThat(db.queryForObject("SELECT count(*) FROM cp_workspace",Long.class)).isEqualTo(1);
                 assertThat(db.queryForObject("SELECT count(*) FROM cp_artifact",Long.class)).isEqualTo(1);
                 assertThat(db.queryForObject("SELECT count(*) FROM cp_inbox",Long.class)).isEqualTo(1);
+            }
+        }
+    }
+
+    // One actual end-to-end path across three CP instances: durable inbound interaction,
+    // managed local/remote worker, known-but-incomplete external operation, owner trace and offline ACK.
+    private static final String REMOTE="restart-fixture-remote";
+    private static final String BASE="/v1/worker-gateway/registrations";
+    private static class RestartPeer implements AutoCloseable {
+        final HttpServer server;
+        final RegisteredPeer registration;
+        final AtomicInteger sends=new AtomicInteger(), gets=new AtomicInteger();
+        final AtomicReference<String> messageId=new AtomicReference<>();
+        final AtomicBoolean failGet=new AtomicBoolean();
+        RestartPeer(String capability,boolean taskResponse)throws Exception{
+            server=HttpServer.create(new InetSocketAddress("127.0.0.1",0),0);
+            String endpoint="http://127.0.0.1:"+server.getAddress().getPort();
+            registration=new RegisteredPeer(GraphService.peer(capability),URI.create(endpoint),capability,
+                "1.0.0",GraphService.skill(capability),"1.0.0");
+            var json=new ObjectMapper();
+            String text=(GraphService.ANALYZE.equals(capability)?"analyzed:":"checked:")+"prepared:artifact://sample@v1";
+            server.createContext("/.well-known/agent-card.json",x->respond(x,json,Map.of("version","1.0.0",
+                "supportedInterfaces",List.of(Map.of("url",endpoint,"protocolBinding","HTTP+JSON","protocolVersion","1.0")),
+                "skills",List.of(Map.of("id",registration.skillId(),"inputModes",List.of("text/plain"),"outputModes",List.of("text/plain"))))));
+            server.createContext("/message:send",x->{
+                sends.incrementAndGet();messageId.set(json.readTree(x.getRequestBody().readAllBytes()).path("message").path("messageId").asText());
+                if(taskResponse)respond(x,json,Map.of("task",Map.of("id","m18-peer-task","contextId","m18-peer-context",
+                    "status",Map.of("state","TASK_STATE_WORKING"))));
+                else respond(x,json,Map.of("message",Map.of("messageId","m18-sibling","role","ROLE_AGENT","contextId","m18-peer-context",
+                    "parts",List.of(Map.of("text",text)))));
+            });
+            server.createContext("/tasks/m18-peer-task",x->{
+                gets.incrementAndGet();
+                if(failGet.get()){x.sendResponseHeaders(503,-1);x.close();return;}
+                respond(x,json,Map.of("id","m18-peer-task","contextId","m18-peer-context","status",Map.of("state","TASK_STATE_COMPLETED"),
+                    "artifacts",List.of(Map.of("artifactId","m18-peer-artifact","parts",List.of(Map.of("text",text))))));
+            });server.start();
+        }
+        public void close(){server.stop(0);}
+    }
+    private <T>T ok(ConfigurableApplicationContext ctx,Response response,Class<T> type)throws Exception{
+        assertThat(response.code()).withFailMessage(response.body()).isEqualTo(200);
+        return ctx.getBean(ObjectMapper.class).readValue(response.body(),type);
+    }
+    private Registration registerManaged(ConfigurableApplicationContext ctx,String token,String key,String kind)throws Exception{
+        return ok(ctx,post(ctx,BASE,token,new Register(key,kind,WorkerGateway.VERSION)),Registration.class);
+    }
+    private ManagedLease claimManaged(ConfigurableApplicationContext ctx,Registration registration,String token,String key,String profile)throws Exception{
+        return ok(ctx,post(ctx,BASE+"/"+registration.registrationId()+"/leases:acquire",token,new Claim(key,profile)),ManagedLease.class);
+    }
+    private Response finishManaged(ConfigurableApplicationContext ctx,Registration registration,String token,ManagedLease lease,Completion completion)throws Exception{
+        return post(ctx,BASE+"/"+registration.registrationId()+"/leases/"+lease.lease().attemptId()+"/events",token,completion);
+    }
+    private A2AWorkerClient remoteManaged(ConfigurableApplicationContext ctx,Registration registration){
+        return new A2AWorkerClient(ctx.getBean(ObjectMapper.class),URI.create("http://127.0.0.1:"+ctx.getEnvironment().getRequiredProperty("local.server.port")),
+            REMOTE,registration.registrationId());
+    }
+
+    @Test @Timeout(60) void integratedManagedA2aGraphRecoversKnownRemoteAcrossRestartsAndDeliversOnce()throws Exception{
+        try(var pg=EmbeddedPostgres.builder().setServerConfig("unix_socket_directories","").start();
+            var analysis=new RestartPeer(GraphService.ANALYZE,true);
+            var validation=new RestartPeer(GraphService.VALIDATE,true)){
+            String expected=System.getProperty("poc.pg.expected.version");
+            assertThat(expected).withFailMessage("Maven must pass the expected server_version_num").isNotBlank();
+            String protocolTask,context,root,delivery;
+            Registration oldRemote,local,next;
+            ManagedLease prep,original,recovered,sibling,join;
+            Completion remoteResult,joinResult;
+            RestartPeer failedPeer,otherPeer;
+            String message=new ObjectMapper().writeValueAsString(Map.of("message",Map.of("messageId","m18-integrated","role","ROLE_USER",
+                "parts",List.of(Map.of("text","graph artifact://sample@v1"))),"configuration",Map.of("returnImmediately",true)));
+            try(var first=start(pg,true)){
+                var db=first.getBean(JdbcTemplate.class);
+                // Query the application DataSource, not a pom or binary filename.
+                assertThat(db.queryForObject("SHOW server_version_num",String.class)).isEqualTo(expected);
+                System.out.println("M18 actual PostgreSQL="+db.queryForObject("SHOW server_version",String.class));
+                var accepted=request(first,"POST","/message:send",CALLER,message);
+                assertThat(accepted.code()).isEqualTo(200);protocolTask=accepted.field("$.task.id");context=accepted.field("$.task.contextId");
+                root=db.queryForObject("SELECT control_task_id FROM cp_agent_message WHERE a2a_task_id=?",String.class,protocolTask);
+                assertThat(root).isNotEqualTo(protocolTask);
+                local=registerManaged(first,WORKER,"m18-local",WorkerGateway.DIRECT);
+                oldRemote=registerManaged(first,REMOTE,"m18-remote-old",WorkerGateway.REMOTE);
+                prep=claimManaged(first,local,WORKER,"m18-prep",WorkerGateway.LOCAL_GRAPH);
+                assertThat(prep.lease().capabilityId()).isEqualTo(GraphService.PREPARE);
+                assertThat(finishManaged(first,local,WORKER,prep,new InProcessToolRuntime().execute(prep)).code()).isEqualTo(200);
+                original=claimManaged(first,oldRemote,REMOTE,"m18-first-remote",WorkerGateway.REMOTE_GRAPH);
+                failedPeer=original.lease().capabilityId().equals(GraphService.ANALYZE)?analysis:validation;
+                otherPeer=failedPeer==analysis?validation:analysis;
+                failedPeer.failGet.set(true);
+                org.junit.jupiter.api.Assertions.assertThrows(java.io.IOException.class,
+                    ()->remoteManaged(first,oldRemote).advance(original.lease(),failedPeer.registration));
+                assertThat(failedPeer.sends).hasValue(1);assertThat(failedPeer.gets).hasValue(1);
+                db.update("UPDATE cp_worker_registration SET expires_at=clock_timestamp()-interval '1 second' WHERE registration_id=?",oldRemote.registrationId());
+                // Staleness is injected at the persisted registration; no pretend completion.
+                assertThat(first.getBean(LifecycleSweepService.class).sweepOnce().changed()).isEqualTo(1);
+                var trace=request(first,"GET","/v1/tasks/"+original.lease().controlTaskId()+"/trace",CALLER,null);
+                assertThat(trace.field("$.sections.lifecycleFindings[0].classification")).isEqualTo("REMOTE_OBSERVE_CANDIDATE");
+                assertThat(trace.field("$.sections.remoteDispatches[0].state")).isEqualTo("KNOWN");
+                assertThat(db.queryForObject("SELECT count(*) FROM cp_inbox",Long.class)).isZero();
+            }
+            failedPeer.failGet.set(false);
+            try(var second=start(pg,true)){
+                var replay=request(second,"POST","/message:send",CALLER,message);
+                assertThat(replay.field("$.task.id")).isEqualTo(protocolTask);
+                assertThat(replay.field("$.task.contextId")).isEqualTo(context);
+                assertThat(replay.field("$.task.status.state")).isEqualTo("TASK_STATE_WORKING");
+                next=registerManaged(second,REMOTE,"m18-remote-new",WorkerGateway.REMOTE);
+                recovered=ok(second,post(second,BASE+"/"+next.registrationId()+"/leases:reclaim",REMOTE,
+                    new Reclaim("m18-reclaim",original.lease().attemptId(),original.lease().leaseEpoch())),ManagedLease.class);
+                assertThat(recovered.binding().recoveryMode()).isEqualTo("REMOTE_OBSERVE_ONLY");
+                assertThat(recovered.lease().controlTaskId()).isEqualTo(original.lease().controlTaskId());
+                assertThat(recovered.binding().sessionId()).isEqualTo(original.binding().sessionId());
+                assertThat(recovered.binding().workspaceId()).isEqualTo(original.binding().workspaceId());
+                assertThat(recovered.lease().leaseEpoch()).isEqualTo(2);
+                org.junit.jupiter.api.Assertions.assertThrows(java.io.IOException.class,
+                    ()->remoteManaged(second,oldRemote).advance(original.lease(),failedPeer.registration));
+                remoteResult=remoteManaged(second,next).execute(recovered.lease(),failedPeer.registration);
+                assertThat(remoteResult.a2aReceipt().messageId()).isEqualTo(failedPeer.messageId.get());
+                assertThat(failedPeer.sends).hasValue(1);assertThat(failedPeer.gets).hasValue(2);
+                assertThat(finishManaged(second,next,REMOTE,recovered,remoteResult).code()).isEqualTo(200);
+                sibling=claimManaged(second,next,REMOTE,"m18-sibling",WorkerGateway.REMOTE_GRAPH);
+                assertThat(sibling.lease().capabilityId()).isEqualTo(otherPeer.registration.capabilityId());
+                assertThat(finishManaged(second,next,REMOTE,sibling,remoteManaged(second,next).execute(sibling.lease(),otherPeer.registration)).code()).isEqualTo(200);
+                assertThat(otherPeer.sends).hasValue(1);
+                assertThat(second.getBean(JdbcTemplate.class).queryForObject("SELECT count(*) FROM cp_inbox",Long.class)).isZero();
+                join=claimManaged(second,local,WORKER,"m18-join",WorkerGateway.LOCAL_GRAPH);
+                assertThat(join.lease().capabilityId()).isEqualTo(GraphService.COMBINE);
+                assertThat(join.binding().workspaceId()).isEqualTo(prep.binding().workspaceId());
+                assertThat(join.binding().sessionId()).isNotEqualTo(prep.binding().sessionId());
+                joinResult=new InProcessToolRuntime().execute(join);
+                assertThat(finishManaged(second,local,WORKER,join,joinResult).code()).isEqualTo(200);
+                assertThat(second.getBean(LifecycleSweepService.class).sweepOnce().resolved()).isEqualTo(1);
+                var inbox=request(second,"GET","/v1/agent-messages/inbox",CALLER,null);
+                delivery=inbox.field("$[0].deliveryId");assertThat(inbox.field("$[0].a2aTaskId")).isEqualTo(protocolTask);
+            }
+            try(var third=start(pg,true)){
+                var db=third.getBean(JdbcTemplate.class);
+                assertThat(finishManaged(third,next,REMOTE,recovered,remoteResult).field("$.replayed")).isEqualTo("true");
+                assertThat(finishManaged(third,local,WORKER,join,joinResult).field("$.replayed")).isEqualTo("true");
+                assertThat(request(third,"GET","/tasks/"+protocolTask,CALLER,null).field("$.status.state")).isEqualTo("TASK_STATE_COMPLETED");
+                assertThat(request(third,"POST","/message:send",CALLER,message).field("$.task.id")).isEqualTo(protocolTask);
+                assertThat(request(third,"POST","/tasks/"+protocolTask+":subscribe",CALLER,null).code()).isEqualTo(400);
+                assertThat(request(third,"GET","/v1/tasks/"+root+"/trace","restart-fixture-other",null).code()).isEqualTo(404);
+                var trace=request(third,"GET","/v1/tasks/"+root+"/trace",CALLER,null);
+                assertThat(trace.code()).withFailMessage(trace.body()).isEqualTo(200);
+                var sections=third.getBean(ObjectMapper.class).readTree(trace.body()).path("sections");
+                assertThat(sections.path("tasks").size()).isEqualTo(5);
+                assertThat(sections.path("attempts").size()).isEqualTo(5);
+                assertThat(sections.path("workerBindings").size()).isEqualTo(5);
+                assertThat(sections.path("sessions").size()).isEqualTo(4);
+                assertThat(sections.path("remoteDispatches").size()).isEqualTo(2);
+                assertThat(sections.path("inboxDeliveries").size()).isEqualTo(1);
+                assertThat(trace.field("$.sections.lifecycleFindings[0].state")).isEqualTo("RESOLVED");
+                assertThat(trace.field("$.sections.agentMessages[0].a2a_task_id")).isEqualTo(protocolTask);
+                assertThat(trace.field("$.sections.inboxDeliveries[0].acknowledged")).isEqualTo("false");
+                assertThat(request(third,"POST","/v1/agent-messages/inbox/"+delivery+":ack",CALLER,null).field("$.acknowledged")).isEqualTo("true");
+                assertThat(request(third,"GET","/v1/agent-messages/inbox",CALLER,null).body()).isEqualTo("[]");
+                assertThat(request(third,"GET","/v1/tasks/"+root+"/trace",CALLER,null).field("$.sections.inboxDeliveries[0].acknowledged")).isEqualTo("true");
+                for(String table:List.of("cp_graph","cp_agent_message","cp_workspace","cp_inbox"))
+                    assertThat(db.queryForObject("SELECT count(*) FROM "+table,Long.class)).isEqualTo(1);
+                assertThat(db.queryForObject("SELECT count(*) FROM cp_a2a_interaction",Long.class)).isEqualTo(2);
+                assertThat(analysis.sends).hasValue(1);assertThat(validation.sends).hasValue(1);
+                System.out.println("M18 full-path: 3 CP contexts, 2 remote sends, 5 attempts, 4 sessions, 1 workspace, 1 acknowledged root delivery.");
             }
         }
     }
