@@ -128,7 +128,7 @@ public class TaskService {
                 SELECT t.* FROM cp_task t JOIN cp_dispatch d USING(control_task_id)
                 WHERE t.tenant_id=? AND t.binding_ref=? AND t.status='ACCEPTED' AND NOT d.consumed
                 AND NOT EXISTS(SELECT 1 FROM cp_graph_node n JOIN cp_plan_node p USING(graph_id,node_id)
-                  JOIN cp_planning_catalog c USING(action_id) WHERE n.control_task_id=t.control_task_id AND (NOT c.enabled OR c.revision<>p.catalog_revision))
+                  JOIN cp_planning_catalog c USING(action_id) WHERE n.control_task_id=t.control_task_id AND (n.retired_revision IS NOT NULL OR NOT c.enabled OR c.revision<>p.catalog_revision))
                 ORDER BY d.created_at,t.control_task_id LIMIT 1 FOR UPDATE OF d SKIP LOCKED
                 """,TASK,worker.tenantId(),binding);
             if (rows.isEmpty()) return Optional.empty();

@@ -29,6 +29,17 @@ public class PlanController {
         var result=plans.admit(identity.authenticate(auth,PrincipalType.AGENT),request);
         return ResponseEntity.status(result.replayed()?200:201).body(result);
     }
+    @PostMapping("/task-graphs/{graphId}:propose-replan")
+    public ResponseEntity<ReplanView> proposeReplan(@RequestHeader(value="Authorization",required=false) String auth,
+            @PathVariable String graphId,@RequestBody ProposeReplan request){
+        return ResponseEntity.status(201).body(plans.proposeReplan(identity.authenticate(auth,PrincipalType.AGENT),graphId,request));
+    }
+    @PostMapping("/task-graphs/{graphId}:apply-replan")
+    public ResponseEntity<GraphAdmission> applyReplan(@RequestHeader(value="Authorization",required=false) String auth,
+            @PathVariable String graphId,@RequestBody ApplyReplan request){
+        var result=plans.applyReplan(identity.authenticate(auth,PrincipalType.AGENT),graphId,request);
+        return ResponseEntity.status(result.replayed()?200:201).body(result);
+    }
     @ExceptionHandler(Failure.class)
     public ResponseEntity<ErrorView> domainError(Failure e){return ResponseEntity.status(e.status()).body(new ErrorView(e.code(),e.getMessage()));}
     @ExceptionHandler(HttpMessageNotReadableException.class)

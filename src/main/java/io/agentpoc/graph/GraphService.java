@@ -5,6 +5,8 @@ import io.agentpoc.domain.Failure;
 import io.agentpoc.policy.FixturePolicy;
 import io.agentpoc.registry.FixtureRegistry;
 import org.springframework.jdbc.core.JdbcTemplate;
+import org.springframework.dao.DataAccessException;
+import java.sql.SQLException;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.support.TransactionTemplate;
 
@@ -36,11 +38,17 @@ public class GraphService {
     }
     public record CreateGraph(String submissionKey,String inputArtifactRef) {}
     public record Node(String nodeId,String capabilityId,String controlTaskId,String status,String artifactId,
-                       String actionId,String actionVersion,Long catalogRevision,String blockedReason) {}
+                       String actionId,String actionVersion,Long catalogRevision,String blockedReason,long introducedRevision,Long retiredRevision) {}
     public record Edge(String sourceNodeId,String targetNodeId,String inputName) {}
     public record GraphView(String graphId,String rootTaskId,long graphRevision,String status,List<Node> nodes,List<Edge> edges,
-                            String planId,String terminalNodeId) {}
+                            String planId,String terminalNodeId,List<Node> retiredNodes,List<RevisionView> history) {}
     public record GraphAdmission(GraphView graph,boolean replayed) {}
+    public record RevisionView(long graphRevision,String planId,String terminalNodeId,Long priorRevision,String patchKey){}
+    public record CompletedEvidence(String artifactId,int version){}
+    public record ReplanBasis(String graphId,String rootTaskId,long graphRevision,String planId,String inputArtifactRef,List<CompletedEvidence> completed){}
+    private record PatchRoot(String root,String tenant,String caller,String input,String intent,long taskRevision,long graphRevision,String status){}
+    private record ExistingNode(String node,String task,String status,Long revision){}
+
     public record PlannedNode(String nodeId,String capabilityId,String actionId,String actionVersion){}
     public record InitialInput(String nodeId,String inputName,String artifactId,int version){}
     public record PlannedGraph(String planId,String terminalNodeId,List<PlannedNode> nodes,List<Edge> edges,List<InitialInput> inputs){}
@@ -84,6 +92,7 @@ public class GraphService {
                 edge(graph,"analyze","combine","analysis");edge(graph,"validate","combine","validation");
             }else{
                 db.update("INSERT INTO cp_graph_plan VALUES (?,?,?,?)",graph,plan.planId(),plan.terminalNodeId(),request.submissionKey());
+                db.update("INSERT INTO cp_graph_revision_history(graph_id,graph_revision,plan_id,terminal_node_id) VALUES (?,1,?,?)",graph,plan.planId(),plan.terminalNodeId());
                 for(var n:plan.nodes()){
                     node(graph,n.nodeId(),n.capabilityId());
                     db.update("""
@@ -109,26 +118,38 @@ public class GraphService {
         // Lock root on read so node statuses and graph projection are from a consistent coordination boundary.
         var roots=db.query("""
             SELECT g.root_task_id,g.graph_revision,t.status,p.plan_id,COALESCE(p.terminal_node_id,'combine')
-            FROM cp_graph g JOIN cp_task t ON t.control_task_id=g.root_task_id LEFT JOIN cp_graph_plan p USING(graph_id)
+            FROM cp_graph g JOIN cp_task t ON t.control_task_id=g.root_task_id
+            LEFT JOIN cp_graph_revision_history p ON p.graph_id=g.graph_id AND p.graph_revision=g.graph_revision
             WHERE g.graph_id=? AND t.tenant_id=? AND t.caller_principal_id=? FOR SHARE OF t
-            """,(r,n)->new GraphView(graph,r.getString(1),r.getLong(2),r.getString(3),List.of(),List.of(),r.getString(4),r.getString(5)),
+            """,(r,n)->new GraphView(graph,r.getString(1),r.getLong(2),r.getString(3),List.of(),List.of(),r.getString(4),r.getString(5),List.of(),List.of()),
             graph,caller.tenantId(),caller.principalId());
         if(roots.isEmpty())throw Failure.missing();
         var root=roots.getFirst();
         var nodes=db.query("""
-            SELECT n.node_id,n.capability_id,n.control_task_id,COALESCE(t.status,'WAITING'),t.artifact_id,
+            SELECT n.node_id,n.capability_id,n.control_task_id,CASE WHEN n.retired_revision IS NOT NULL THEN 'SUPERSEDED' ELSE COALESCE(t.status,'WAITING') END,t.artifact_id,
                 p.action_id,p.action_version,p.catalog_revision,
-                CASE WHEN t.status IS DISTINCT FROM 'COMPLETED' AND NOT c.enabled THEN 'CAPABILITY_DISABLED'
-                     WHEN t.status IS DISTINCT FROM 'COMPLETED' AND c.revision<>p.catalog_revision THEN 'CAPABILITY_REVISION_CHANGED'
-                     ELSE NULL END
+                CASE WHEN n.retired_revision IS NULL AND t.status IS DISTINCT FROM 'COMPLETED' AND NOT c.enabled THEN 'CAPABILITY_DISABLED'
+                     WHEN n.retired_revision IS NULL AND t.status IS DISTINCT FROM 'COMPLETED' AND c.revision<>p.catalog_revision THEN 'CAPABILITY_REVISION_CHANGED'
+                     ELSE NULL END,n.introduced_revision,n.retired_revision
             FROM cp_graph_node n LEFT JOIN cp_task t USING(control_task_id)
             LEFT JOIN cp_plan_node p USING(graph_id,node_id) LEFT JOIN cp_planning_catalog c USING(action_id)
             WHERE n.graph_id=? ORDER BY n.node_id
             """,(r,n)->new Node(r.getString(1),r.getString(2),r.getString(3),r.getString(4),r.getString(5),
-                r.getString(6),r.getString(7),r.getObject(8,Long.class),r.getString(9)),graph);
-        var edges=db.query("SELECT source_node_id,target_node_id,input_name FROM cp_graph_edge WHERE graph_id=? ORDER BY target_node_id,input_name",
+                r.getString(6),r.getString(7),r.getObject(8,Long.class),r.getString(9),r.getLong(10),r.getObject(11,Long.class)),graph);
+        var edges=db.query("""
+            SELECT e.source_node_id,e.target_node_id,e.input_name FROM cp_graph_edge e
+            JOIN cp_graph_node src ON src.graph_id=e.graph_id AND src.node_id=e.source_node_id
+            JOIN cp_graph_node dst ON dst.graph_id=e.graph_id AND dst.node_id=e.target_node_id
+            WHERE e.graph_id=? AND src.retired_revision IS NULL AND dst.retired_revision IS NULL ORDER BY e.target_node_id,e.input_name
+            """,
             (r,n)->new Edge(r.getString(1),r.getString(2),r.getString(3)),graph);
-        return new GraphView(graph,root.rootTaskId(),root.graphRevision(),root.status(),nodes,edges,root.planId(),root.terminalNodeId());
+        var history=db.query("""
+            SELECT graph_revision,plan_id,terminal_node_id,prior_revision,patch_key FROM cp_graph_revision_history
+            WHERE graph_id=? ORDER BY graph_revision
+            """,(r,n)->new RevisionView(r.getLong(1),r.getString(2),r.getString(3),r.getObject(4,Long.class),r.getString(5)),graph);
+        return new GraphView(graph,root.rootTaskId(),root.graphRevision(),root.status(),
+            nodes.stream().filter(n->n.retiredRevision()==null).toList(),edges,root.planId(),root.terminalNodeId(),
+            nodes.stream().filter(n->n.retiredRevision()!=null).toList(),history);
     }
     private void event(String task,long revision,String type){
         db.update("INSERT INTO cp_task_event(control_task_id,task_revision,event_type) VALUES (?,?,?)",task,revision,type);
@@ -136,7 +157,7 @@ public class GraphService {
     private void releaseReady(String graph,Root root){
         // Serialized by root lock (or graph creation transaction). Only completed, versioned data releases a node.
         var candidates=db.query("""
-            SELECT n.node_id,n.capability_id FROM cp_graph_node n WHERE n.graph_id=? AND n.control_task_id IS NULL
+            SELECT n.node_id,n.capability_id FROM cp_graph_node n WHERE n.graph_id=? AND n.control_task_id IS NULL AND n.retired_revision IS NULL
             AND NOT EXISTS (
               SELECT 1 FROM cp_graph_edge e JOIN cp_graph_node up ON up.graph_id=e.graph_id AND up.node_id=e.source_node_id
               LEFT JOIN cp_task t ON t.control_task_id=up.control_task_id LEFT JOIN cp_artifact a ON a.artifact_id=t.artifact_id
@@ -179,7 +200,7 @@ public class GraphService {
     }
     public void checkCurrentCapability(String task){
         var current=db.query("""
-            SELECT c.enabled AND c.revision=p.catalog_revision FROM cp_graph_node n JOIN cp_plan_node p USING(graph_id,node_id)
+            SELECT n.retired_revision IS NULL AND c.enabled AND c.revision=p.catalog_revision FROM cp_graph_node n JOIN cp_plan_node p USING(graph_id,node_id)
             JOIN cp_planning_catalog c USING(action_id) WHERE n.control_task_id=? FOR SHARE OF c
             """,(r,n)->r.getBoolean(1),task);
         if(!current.isEmpty()&&!current.getFirst())throw Failure.forbidden();
@@ -223,16 +244,134 @@ public class GraphService {
             FROM cp_graph g JOIN cp_task t ON t.control_task_id=g.root_task_id WHERE g.graph_id=? FOR UPDATE OF t
             """,(r,n)->new Root(r.getString(1),r.getString(2),r.getString(3),r.getString(4),r.getString(5)),work.graphId()).getFirst();
         releaseReady(work.graphId(),root);
-        String terminal=db.query("SELECT terminal_node_id FROM cp_graph_plan WHERE graph_id=?",(r,n)->r.getString(1),work.graphId())
+        String terminal=db.query("""
+            SELECT h.terminal_node_id FROM cp_graph_revision_history h JOIN cp_graph g USING(graph_id)
+            WHERE h.graph_id=? AND h.graph_revision=g.graph_revision
+            """,(r,n)->r.getString(1),work.graphId())
             .stream().findFirst().orElse("combine");
         if(work.nodeId().equals(terminal)){
             String artifact="result-"+root.id();
             db.update("INSERT INTO cp_artifact VALUES (?,?,1,?)",artifact,root.id(),result);
-            if(db.update("UPDATE cp_task SET status='COMPLETED',revision=3,artifact_id=? WHERE control_task_id=? AND status='RUNNING' AND revision=2",
-                    artifact,root.id())!=1)throw Failure.conflict("Root already completed");
-            event(root.id(),3,"TaskCompleted");
+            var revisions=db.query("UPDATE cp_task SET status='COMPLETED',revision=revision+1,artifact_id=? WHERE control_task_id=? AND status='RUNNING' RETURNING revision",
+                    (r,n)->r.getLong(1),artifact,root.id());
+            if(revisions.size()!=1)throw Failure.conflict("Root already completed");
+            event(root.id(),revisions.getFirst(),"TaskCompleted");
             db.update("INSERT INTO cp_inbox(delivery_id,control_task_id,artifact_id) VALUES (?,?,?)",id(),root.id(),artifact);
         }
         return true;
+    }
+
+    /** The graph root is the structural serialization point; snapshot only authorized, immutable artifact refs. */
+    public ReplanBasis replanBasis(Principal caller,String graph,long expectedRevision,boolean lockForPatch){
+        policy.checkAdmission(caller);
+        PatchRoot root=patchRoot(caller,graph,lockForPatch);
+        if(root.graphRevision()!=expectedRevision)throw Failure.conflict("Graph revision changed");
+        if(!"RUNNING".equals(root.status()))throw Failure.conflict("Root is not running");
+        String plan=db.query("""
+            SELECT plan_id FROM cp_graph_revision_history WHERE graph_id=? AND graph_revision=?
+            """,(r,n)->r.getString(1),graph,expectedRevision).stream().findFirst()
+            .orElseThrow(()->Failure.conflict("Only planner-admitted graphs support replan"));
+        if(lockForPatch){
+            // Existing claim locks dispatch then child; completion locks child then root.
+            // Holding root and NOWAIT on both affected row sets prevents lock-order deadlock:
+            // any claim/completion already in progress makes this patch conflict and roll back.
+            try{
+                db.query("""
+                    SELECT d.control_task_id FROM cp_dispatch d JOIN cp_graph_node n USING(control_task_id)
+                    WHERE n.graph_id=? AND n.retired_revision IS NULL ORDER BY d.control_task_id FOR UPDATE OF d NOWAIT
+                    """,(r,n)->r.getString(1),graph);
+                var tasks=db.query("""
+                    SELECT t.status FROM cp_task t JOIN cp_graph_node n USING(control_task_id)
+                    WHERE n.graph_id=? AND n.retired_revision IS NULL ORDER BY t.control_task_id FOR UPDATE OF t NOWAIT
+                    """,(r,n)->r.getString(1),graph);
+                if(tasks.stream().anyMatch(x->!Set.of("ACCEPTED","COMPLETED").contains(x)))
+                    throw Failure.conflict("Graph has in-flight or unresolved work; reconcile before patch");
+            }catch(DataAccessException busy){
+                // Spring JDBC version may wrap PostgreSQL NOWAIT as UncategorizedSQLException.
+                // Translate explicitly only the PostgreSQL lock_not_available SQLSTATE.
+                for(Throwable cause=busy;cause!=null;cause=cause.getCause())
+                    if(cause instanceof SQLException sql && "55P03".equals(sql.getSQLState()))
+                        throw Failure.conflict("Graph worker transition in progress; recheck before patch");
+                throw busy;
+            }
+        }
+        var completed=db.query("""
+            SELECT a.artifact_id,a.version FROM cp_graph_node n JOIN cp_task t USING(control_task_id)
+            JOIN cp_artifact a ON a.artifact_id=t.artifact_id
+            WHERE n.graph_id=? AND n.retired_revision IS NULL AND t.status='COMPLETED' ORDER BY a.artifact_id
+            """,(r,n)->new CompletedEvidence(r.getString(1),r.getInt(2)),graph);
+        return new ReplanBasis(graph,root.root(),expectedRevision,plan,root.input(),List.copyOf(completed));
+    }
+    private PatchRoot patchRoot(Principal caller,String graph,boolean exclusive){
+        return db.query("""
+            SELECT t.control_task_id,t.tenant_id,t.caller_principal_id,t.input_artifact_ref,t.intent_hash,
+                t.revision,g.graph_revision,t.status
+            FROM cp_graph g JOIN cp_task t ON t.control_task_id=g.root_task_id
+            WHERE g.graph_id=? AND t.tenant_id=? AND t.caller_principal_id=?
+            """+(exclusive?" FOR UPDATE OF t":" FOR SHARE OF t"),
+            (r,n)->new PatchRoot(r.getString(1),r.getString(2),r.getString(3),r.getString(4),r.getString(5),r.getLong(6),r.getLong(7),r.getString(8)),
+            graph,caller.tenantId(),caller.principalId()).stream().findFirst().orElseThrow(Failure::missing);
+    }
+
+    /** The caller MUST already hold the exclusive root + NOWAIT child/dispatch locks from replanBasis
+     * and independently revalidate the exact scoped proposal in the same transaction.
+     */
+    public GraphAdmission applyReplan(Principal caller,String graph,long expectedRevision,String patchKey,PlannedGraph plan){
+        PatchRoot root=patchRoot(caller,graph,true);
+        if(root.graphRevision()!=expectedRevision||!"RUNNING".equals(root.status()))throw Failure.conflict("Graph revision/state changed");
+        long next=expectedRevision+1;
+        // Reject even expired running attempts: expiry alone does not establish absence of remote effects.
+        var existing=db.query("""
+            SELECT n.node_id,n.control_task_id,COALESCE(t.status,'WAITING'),t.revision
+            FROM cp_graph_node n LEFT JOIN cp_task t USING(control_task_id)
+            WHERE n.graph_id=? AND n.retired_revision IS NULL ORDER BY n.node_id
+            """,(r,n)->new ExistingNode(r.getString(1),r.getString(2),r.getString(3),r.getObject(4,Long.class)),graph);
+        if(existing.stream().anyMatch(n->!Set.of("WAITING","ACCEPTED","COMPLETED").contains(n.status())))
+            throw Failure.conflict("Graph has in-flight or unresolved work; reconcile before patch");
+        for(var old:existing){
+            if("COMPLETED".equals(old.status()))continue;
+            if(old.task()!=null){
+                if(Boolean.TRUE.equals(db.queryForObject("SELECT EXISTS(SELECT 1 FROM cp_attempt WHERE control_task_id=?)",Boolean.class,old.task())))
+                    throw Failure.conflict("Old candidate already has execution history");
+                if(db.update("UPDATE cp_task SET status='CANCELED',revision=revision+1 WHERE control_task_id=? AND status='ACCEPTED' AND revision=?",
+                    old.task(),old.revision())!=1)throw Failure.conflict("Old candidate state changed");
+                db.update("UPDATE cp_dispatch SET consumed=true WHERE control_task_id=?",old.task());
+                event(old.task(),old.revision()+1,"GraphNodeSuperseded");
+            }
+            db.update("UPDATE cp_graph_node SET retired_revision=? WHERE graph_id=? AND node_id=? AND retired_revision IS NULL",next,graph,old.node());
+        }
+        // New identities include structural revision; no old Node/Task/Attempt ID is recycled.
+        Map<String,String> names=new HashMap<>();
+        for(var n:plan.nodes()){
+            String id="r"+next+"-"+n.nodeId();names.put(n.nodeId(),id);
+            db.update("INSERT INTO cp_graph_node(graph_id,node_id,capability_id,introduced_revision) VALUES (?,?,?,?)",graph,id,n.capabilityId(),next);
+            db.update("""
+                INSERT INTO cp_plan_node(graph_id,node_id,action_id,action_version,catalog_revision)
+                SELECT ?,?,?,?,revision FROM cp_planning_catalog WHERE action_id=?
+                """,graph,id,n.actionId(),n.actionVersion(),n.actionId());
+        }
+        for(var e:plan.edges())edge(graph,names.get(e.sourceNodeId()),names.get(e.targetNodeId()),e.inputName());
+        for(var input:plan.inputs()){
+            var producer=db.query("""
+                SELECT n.node_id FROM cp_graph_node n JOIN cp_task t USING(control_task_id) JOIN cp_artifact a ON a.artifact_id=t.artifact_id
+                WHERE n.graph_id=? AND n.retired_revision IS NULL AND t.status='COMPLETED' AND a.artifact_id=? AND a.version=?
+                """,(r,n)->r.getString(1),graph,input.artifactId(),input.version());
+            String target=names.get(input.nodeId());
+            if(!producer.isEmpty())edge(graph,producer.getFirst(),target,input.inputName());
+            else db.update("INSERT INTO cp_graph_input VALUES (?,?,?,?,?)",graph,target,input.inputName(),input.artifactId(),input.version());
+        }
+        String terminal=names.get(plan.terminalNodeId());
+        if(terminal==null)throw Failure.bad("Patch is missing a terminal node");
+        db.update("""
+            INSERT INTO cp_graph_revision_history(graph_id,graph_revision,plan_id,terminal_node_id,patch_key,prior_revision)
+            VALUES (?,?,?,?,?,?)
+            """,graph,next,plan.planId(),terminal,patchKey,expectedRevision);
+        if(db.update("UPDATE cp_graph SET graph_revision=? WHERE graph_id=? AND graph_revision=?",next,graph,expectedRevision)!=1)
+            throw Failure.conflict("Graph revision changed");
+        if(db.update("UPDATE cp_task SET revision=revision+1 WHERE control_task_id=? AND status='RUNNING' AND revision=?",root.root(),root.taskRevision())!=1)
+            throw Failure.conflict("Root revision changed");
+        event(root.root(),root.taskRevision()+1,"GraphPatched");
+        releaseReady(graph,new Root(root.root(),root.tenant(),root.caller(),root.input(),root.intent()));
+        return new GraphAdmission(view(caller,graph),false);
     }
 }
