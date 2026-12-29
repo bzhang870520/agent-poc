@@ -24,7 +24,11 @@ public class FixtureIdentity {
                            @Value("${poc.worker-b-token:}") String workerB,
                            @Value("${poc.worker-harness-token:}") String harness,
                            @Value("${poc.worker-remote-token:}") String remote,
-                           @Value("${poc.worker-dsh-token:}") String dsh) {
+                           @Value("${poc.worker-dsh-token:}") String dsh,
+                           @Value("${poc.project-product-token:}") String product,
+                           @Value("${poc.project-architect-token:}") String architect,
+                           @Value("${poc.project-developer-token:}") String developer,
+                           @Value("${poc.project-qa-token:}") String qa) {
         if (caller.isBlank() || other.isBlank() || worker.isBlank() || denied.isBlank()
                 || java.util.Set.of(caller, other, worker, denied).size() != 4) {
             throw new IllegalArgumentException("Distinct, nonempty PoC fixture tokens required");
@@ -39,12 +43,21 @@ public class FixtureIdentity {
         optional(configured,harness,new Principal("tenant-01","worker-03",PrincipalType.WORKER));
         optional(configured,remote,new Principal("tenant-01","worker-04",PrincipalType.WORKER));
         optional(configured,dsh,new Principal("tenant-01","worker-05",PrincipalType.WORKER));
+        optional(configured,product,new Principal("tenant-01","agent-project-product",PrincipalType.AGENT));
+        optional(configured,architect,new Principal("tenant-01","agent-project-architect",PrincipalType.AGENT));
+        optional(configured,developer,new Principal("tenant-01","agent-project-developer",PrincipalType.AGENT));
+        optional(configured,qa,new Principal("tenant-01","agent-project-qa",PrincipalType.AGENT));
         principals=Map.copyOf(configured);
     }
 
     private static void optional(Map<String,Principal> map,String token,Principal principal){
         if(token.isBlank())return;
         if(map.putIfAbsent(token,principal)!=null)throw new IllegalArgumentException("Distinct fixture tokens required");
+    }
+
+    /** Public identity metadata only, not a token lookup. */
+    public boolean configuredAgent(String tenant,String principal){
+        return principals.containsValue(new Principal(tenant,principal,PrincipalType.AGENT));
     }
 
     public Principal authenticate(String authorization, PrincipalType expectedType) {

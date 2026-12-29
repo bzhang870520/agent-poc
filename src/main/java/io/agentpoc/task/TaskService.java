@@ -62,20 +62,22 @@ public class TaskService {
             return HexFormat.of().formatHex(MessageDigest.getInstance("SHA-256").digest(value.getBytes(StandardCharsets.UTF_8)));
         } catch (java.security.NoSuchAlgorithmException e) { throw new IllegalStateException(e); }
     }
-    private static void validate(CreateTask r,boolean gateway) {
+    private static void validate(CreateTask r,String reservedPrefix) {
         if (r == null || r.requestedCapabilityId() == null || !KEY.matcher(r.requestedCapabilityId()).matches()
                 || r.capabilityVersion() == null || !KEY.matcher(r.capabilityVersion()).matches()
                 || r.inputArtifactRef() == null || !INPUT.matcher(r.inputArtifactRef()).matches()
-                || r.submissionKey() == null || (gateway ? !r.submissionKey().startsWith("internal:a2a:") : r.submissionKey().startsWith("internal:")) || !KEY.matcher(r.submissionKey()).matches()) {
+                || r.submissionKey() == null || (reservedPrefix!=null ? !r.submissionKey().startsWith(reservedPrefix) : r.submissionKey().startsWith("internal:")) || !KEY.matcher(r.submissionKey()).matches()) {
             throw Failure.bad("Capability, version, synthetic artifact reference and submission key are required");
         }
     }
 
-    public Admission admit(Principal caller, CreateTask request) {return admit(caller,request,false);}
+    public Admission admit(Principal caller, CreateTask request) {return admit(caller,request,null);}
     /** Internal gateway admission only; external native APIs cannot use the reserved key namespace. */
-    public Admission admitFromGateway(Principal caller,CreateTask request){return admit(caller,request,true);}
-    private Admission admit(Principal caller,CreateTask request,boolean gateway) {
-        validate(request,gateway);
+    public Admission admitFromGateway(Principal caller,CreateTask request){return admit(caller,request,"internal:a2a:");}
+    /** Internal project admission: caller is the authenticated, explicitly assigned role agent. */
+    public Admission admitFromProject(Principal caller,CreateTask request){return admit(caller,request,"internal:project:");}
+    private Admission admit(Principal caller,CreateTask request,String reservedPrefix) {
+        validate(request,reservedPrefix);
         policy.checkAdmission(caller);
         // Delimiter cannot appear in any validated field. Stable semantic identity independent of delivery.
         String intentHash = hash(request.requestedCapabilityId() + "\n" + request.capabilityVersion() + "\n" + request.inputArtifactRef());

@@ -1,0 +1,266 @@
+openapi: 3.1.0
+info:
+  title: Agent PoC M20 project delivery scenario API
+  version: 0.20.0
+  description: >-
+    Additive domain API. Existing control-plane/Worker/A2A APIs remain in m17.openapi.yaml.
+    One synthetic Capability Registry project goal; separate domain DAG and existing private
+    Control Tasks. Fixture identities and public/shared project deliverables are not production identity.
+servers:
+  - url: http://127.0.0.1:8080
+security:
+  - fixtureBearer: []
+paths:
+  /v1/projects:
+    post:
+      summary: Manager in a configured five-role fixture creates an idempotent project
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/CreateProject' }
+      responses:
+        '201':
+          description: Initial GOAP revision and explicit assignments persisted
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ProjectResult' }
+        '200':
+          description: Exact submission key replay
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ProjectResult' }
+        '400': { description: Invalid goal or key }
+        '401': { description: Authentication required }
+        '403': { description: Not a manager Agent }
+        '422': { description: Required fixture identities not configured }
+  /v1/projects/{id}:
+    parameters:
+      - { name: id, in: path, required: true, schema: { type: string } }
+    get:
+      summary: Project participant reads a consistent project graph and published evidence
+      description: Other role drafts are redacted, and Task read authority is not granted.
+      responses:
+        '200':
+          description: Owner/participant-scoped project projection
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ProjectView' }
+        '401': { description: Authentication required }
+        '403': { description: Denied identity or principal type }
+        '404': { description: Project not visible }
+  /v1/projects/{id}/work-items/{node}:accept:
+    parameters:
+      - { name: id, in: path, required: true, schema: { type: string } }
+      - { name: node, in: path, required: true, schema: { type: string } }
+    post:
+      summary: Explicitly assigned role agent accepts a ready work item and pins the immutable draft into its own Control Task
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/AcceptWork' }
+      responses:
+        '201':
+          description: Accepted once; draft digest and actual Control Task ID
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Accepted' }
+        '200':
+          description: Exact variant replay, same Control Task
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Accepted' }
+        '400': { description: Variant incompatible with work kind }
+        '401': { description: Authentication required }
+        '403': { description: Not the assigned principal }
+        '404': { description: Project or item not visible }
+        '409': { description: Dependency not published, immutable draft conflict or project not active }
+  /v1/projects/{id}/work-items/{node}:publish:
+    parameters:
+      - { name: id, in: path, required: true, schema: { type: string } }
+      - { name: node, in: path, required: true, schema: { type: string } }
+    post:
+      summary: Publish the exact draft after the same role-owned Control Task completed
+      description: A Task completion does not itself publish project evidence. Publishing a failed QA report triggers a bounded GOAP replan.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/PublishWork' }
+      responses:
+        '200':
+          description: Published once or exact replay; project revision/status reflects QA
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ProjectResult' }
+        '400': { description: Invalid digest }
+        '401': { description: Authentication required }
+        '403': { description: Not assigned principal }
+        '404': { description: Project or item not visible }
+        '409': { description: Task not completed, digest or validation receipt mismatch }
+  /v1/projects/{id}:close:
+    parameters:
+      - { name: id, in: path, required: true, schema: { type: string } }
+    post:
+      summary: Assigned manager closes exact latest passing QA evidence
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/CloseProject' }
+      responses:
+        '200':
+          description: Durable closure or exact closure replay
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ProjectResult' }
+        '400': { description: Invalid close command }
+        '401': { description: Authentication required }
+        '403': { description: Not assigned manager }
+        '404': { description: Project not visible }
+        '409': { description: Latest QA evidence/revision conflict, project blocked or not ready }
+components:
+  securitySchemes:
+    fixtureBearer: { type: http, scheme: bearer }
+  schemas:
+    CreateProject:
+      type: object
+      required: [submissionKey, goal]
+      properties:
+        submissionKey: { type: string, pattern: '^[A-Za-z0-9._:-]{1,128}$' }
+        goal: { const: REGISTRY_DISABLE_GUARD }
+    AcceptWork:
+      type: object
+      required: [variant]
+      properties:
+        variant:
+          enum: [REQUIRE_DISABLE_GUARD, VERSIONED_RESOLUTION_GUARD, IGNORE_DISABLED, ENFORCE_ENABLED, VERIFY_CANDIDATE]
+    PublishWork:
+      type: object
+      required: [deliverableDigest]
+      properties:
+        deliverableDigest: { type: string, pattern: '^[0-9a-f]{64}$' }
+    CloseProject:
+      type: object
+      required: [operationKey, expectedGraphRevision, testDigest]
+      properties:
+        operationKey: { type: string, pattern: '^[A-Za-z0-9._:-]{1,128}$' }
+        expectedGraphRevision: { type: integer, minimum: 1 }
+        testDigest: { type: string, pattern: '^[0-9a-f]{64}$' }
+    ProjectResult:
+      type: object
+      required: [project, replayed]
+      properties:
+        project: { $ref: '#/components/schemas/ProjectView' }
+        replayed: { type: boolean }
+    Accepted:
+      type: object
+      required: [workItem, replayed]
+      properties:
+        workItem: { $ref: '#/components/schemas/WorkView' }
+        replayed: { type: boolean }
+    Role:
+      enum: [PROJECT_MANAGER, PRODUCT, ARCHITECT, DEVELOPER, QA]
+    Assignment:
+      type: object
+      required: [assignmentId, role, principalId]
+      properties:
+        assignmentId: { type: string }
+        role: { $ref: '#/components/schemas/Role' }
+        principalId: { type: string }
+    WorkView:
+      type: object
+      required: [nodeId, role, principalId, kind, introducedRevision, state]
+      properties:
+        nodeId: { type: string }
+        role: { $ref: '#/components/schemas/Role' }
+        principalId: { type: string }
+        kind: { enum: [REQUIREMENTS, DESIGN, IMPLEMENTATION, TEST] }
+        introducedRevision: { type: integer, minimum: 1, maximum: 3 }
+        state: { enum: [WAITING, READY, ACCEPTED, PUBLISHED], description: Project work state. Control Task execution state is a separate projection. }
+        controlTaskId: { type: [string, 'null'] }
+        controlTaskStatus: { type: [string, 'null'] }
+        deliverableDigest: { type: [string, 'null'], description: Private until published or requested by the assigned principal }
+        deliverable:
+          oneOf:
+            - { type: 'null' }
+            - { $ref: '#/components/schemas/Deliverable' }
+        validationArtifactId: { type: [string, 'null'], description: Immutable M1 reference validation receipt, not the domain deliverable }
+        publishedAt: { type: [string, 'null'], format: date-time }
+    Deliverable:
+      type: object
+      required: [projectId, nodeId, kind, variant, introducedRevision, inputDigests]
+      properties:
+        projectId: { type: string }
+        nodeId: { type: string }
+        kind: { enum: [REQUIREMENTS, DESIGN, IMPLEMENTATION, TEST] }
+        variant: { type: string }
+        introducedRevision: { type: integer }
+        inputDigests: { type: object, additionalProperties: { type: string } }
+        acceptanceCriteria: { type: array, items: { type: string } }
+        decision: { type: string }
+        candidateMode: { enum: [IGNORE_DISABLED, ENFORCE_ENABLED] }
+        candidateRevision: { type: integer }
+        requirementDigest: { type: string }
+        architectureDigest: { type: string }
+        candidateNodeId: { type: string }
+        candidateDigest: { type: string }
+        checks: { type: object, additionalProperties: { type: boolean } }
+        outcome: { enum: [PASS, FAIL] }
+    Edge:
+      type: object
+      required: [sourceNodeId, targetNodeId]
+      properties:
+        sourceNodeId: { type: string }
+        targetNodeId: { type: string }
+    Revision:
+      type: object
+      required: [graphRevision, reason, plannerKind, proposal, recordedAt]
+      properties:
+        graphRevision: { type: integer, minimum: 1, maximum: 3 }
+        reason: { enum: [INITIAL_GOAL, QA_DEFECT] }
+        sourceNodeId: { type: [string, 'null'] }
+        sourceDigest: { type: [string, 'null'] }
+        plannerKind: { const: BOUNDED_GOAP }
+        proposal: { $ref: 'm17.openapi.yaml#/components/schemas/PlanProposal' }
+        recordedAt: { type: string, format: date-time }
+    Event:
+      type: object
+      required: [sequence, actorId, type, graphRevision, recordedAt]
+      properties:
+        sequence: { type: integer, minimum: 1 }
+        actorId: { type: string }
+        type: { enum: [PROJECT_CREATED, ROLE_ACCEPTED, DELIVERABLE_PUBLISHED, GRAPH_REVISED, REVIEW_READY, BLOCKED, PROJECT_CLOSED] }
+        nodeId: { type: [string, 'null'] }
+        graphRevision: { type: integer, minimum: 1, maximum: 3 }
+        recordedAt: { type: string, format: date-time }
+    Closure:
+      type: object
+      required: [operationKey, graphRevision, testNodeId, testDigest, managerId, recordedAt]
+      properties:
+        operationKey: { type: string }
+        graphRevision: { type: integer }
+        testNodeId: { type: string }
+        testDigest: { type: string }
+        managerId: { type: string }
+        recordedAt: { type: string, format: date-time }
+    ProjectView:
+      type: object
+      required: [projectId, tenantId, managerId, goal, graphRevision, status, assignments, workItems, edges, revisions, events]
+      properties:
+        projectId: { type: string }
+        tenantId: { type: string }
+        managerId: { type: string }
+        goal: { const: REGISTRY_DISABLE_GUARD }
+        graphRevision: { type: integer, minimum: 1, maximum: 3 }
+        status: { enum: [IN_PROGRESS, READY_FOR_REVIEW, BLOCKED, COMPLETED] }
+        assignments: { type: array, items: { $ref: '#/components/schemas/Assignment' } }
+        workItems: { type: array, items: { $ref: '#/components/schemas/WorkView' } }
+        edges: { type: array, items: { $ref: '#/components/schemas/Edge' } }
+        revisions: { type: array, items: { $ref: '#/components/schemas/Revision' } }
+        events: { type: array, items: { $ref: '#/components/schemas/Event' } }
+        closure:
+          oneOf:
+            - { type: 'null' }
+            - { $ref: '#/components/schemas/Closure' }

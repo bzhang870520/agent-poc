@@ -4,7 +4,7 @@ set -euo pipefail
 cd "$(dirname "$0")/.."
 scenario="${1:-both}"
 mode="${2:-}"
-case "$scenario" in both|a2a|plan) ;; *) echo "Usage: bash scripts/run-demo.sh [both|a2a|plan] [--offline]" >&2; exit 2;; esac
+case "$scenario" in both|a2a|plan|project) ;; *) echo "Usage: bash scripts/run-demo.sh [both|a2a|plan|project] [--offline]" >&2; exit 2;; esac
 case "$mode" in "") offline=();; --offline) offline=(--offline);; *) echo "Unknown mode: $mode" >&2; exit 2;; esac
 [[ $# -le 2 ]] || exit 2
 for command in java mvn node npm; do command -v "$command" >/dev/null || { echo "Missing $command" >&2; exit 2; }; done

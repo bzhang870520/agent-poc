@@ -50,8 +50,9 @@ public final class DemoMain {
     private static void check(boolean ok,String message){if(!ok)throw new IllegalStateException(message);}
     private static String token(){return UUID.randomUUID().toString();}
     public static void main(String[] args)throws Exception{
-        if(args.length!=2||!Set.of("both","a2a","plan").contains(args[0]))
-            throw new IllegalArgumentException("Usage through scripts/run-demo.sh [both|a2a|plan]");
+        if(args.length!=2||!Set.of("both","a2a","plan","project").contains(args[0]))
+            throw new IllegalArgumentException("Usage through scripts/run-demo.sh [both|a2a|plan|project]");
+        if("project".equals(args[0])){ProjectDemo.run();return;}
         Path node=Path.of(args[1]).toAbsolutePath();
         check(Files.isExecutable(node),"Verified Node executable required");
         check(Files.isRegularFile(Path.of("dsh-worker/run.mjs")),"Run from repository root");
