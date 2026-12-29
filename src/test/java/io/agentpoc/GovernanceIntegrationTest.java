@@ -190,6 +190,16 @@ class GovernanceIntegrationTest {
         assertThat(post("/v1/governed-tasks/"+a.task()+":reconcile",B,null).field("$.targetReceiptId")).isEqualTo(receipt);
         assertThat(count("fixture_target_receipt")).isEqualTo(1);
         assertThat(count("cp_inbox")).isEqualTo(1);assertThat(version()).isEqualTo(2);assertThat(contents()).isEqualTo("committed once");
+        var trace=get("/v1/tasks/"+a.task()+"/trace",B);
+        assertThat(trace.code()).withFailMessage(trace.body()).isEqualTo(200);
+        assertThat(trace.field("$.sections.targetReceipts[0].receipt_id")).isEqualTo(receipt);
+        assertThat(trace.field("$.sections.approvals[0].decision")).isEqualTo("APPROVED");
+        assertThat(trace.field("$.sections.governedActions[0].status")).isEqualTo("CONFIRMED");
+        assertThat(trace.field("$.sections.lifecycleFindings[0].state")).isEqualTo("RESOLVED");
+        assertThat(trace.body()).contains("OutcomeUnknown","TargetConfirmed").doesNotContain("committed once",
+            "DelegationIssued","DelegationRevoked","payload_hash","target_ref");
+        assertThat(get("/v1/tasks/"+a.task()+"/trace",A).code()).isEqualTo(404);
+
     }
     @Test void expiredApprovalBlocksExecutionEvenWithLiveWorker()throws Exception{
         var a=submit(grant(),"expired-approval",1,"not allowed");approve(a);var l=claim(W1);

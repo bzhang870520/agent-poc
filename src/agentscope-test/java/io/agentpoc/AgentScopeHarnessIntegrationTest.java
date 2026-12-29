@@ -169,6 +169,12 @@ class AgentScopeHarnessIntegrationTest {
                 assertThat(db.queryForObject("SELECT count(*) FROM cp_runtime_session",Long.class)).isEqualTo(1);
                 assertThat(db.queryForObject("SELECT count(*) FROM cp_workspace",Long.class)).isEqualTo(1);
                 assertThat(db.queryForObject("SELECT count(*) FROM cp_inbox",Long.class)).isEqualTo(1);
+                var trace=call(ctx,"GET","/v1/tasks/"+original.lease().controlTaskId()+"/trace",CALLER,null);
+                assertThat(trace.status()).withFailMessage(trace.body()).isEqualTo(200);
+                assertThat(trace.field("$.sections.checkpoints[0].checkpoint_id")).isEqualTo(descriptor.checkpointId());
+                assertThat(trace.body()).contains(descriptor.checkpointId(),"RESUME_COMPATIBLE_CHECKPOINT",
+                    replacement.lease().attemptId(),original.lease().attemptId())
+                    .doesNotContain(before.historicalMarker(),before.contentBase64(),"content_digest","input_digest");
                 System.out.println("M12 native restart: distinct JVMs plus CP restart; historical marker recovered from model input; first tool calls=1, resumed=0; one logical result.");
             }
             // Schema initialization must also tolerate already persisted RESUME bindings.

@@ -173,6 +173,78 @@ class ControlPlaneIntegrationTest {
         assertThat(request("GET","/v1/tasks/"+taskId,CALLER,null).field("$.revision")).isEqualTo("3");
     }
 
+    @Test @Timeout(30) void taskTraceIsScopedReadOnlyAndConsistentDuringCompletion()throws Exception{
+        String task=request("POST","/v1/tasks",CALLER,submission("trace-task","artifact://trace-secret@v1")).field("$.task.controlTaskId");
+        String other=request("POST","/v1/tasks",OTHER,submission("trace-other","artifact://other-secret@v1")).field("$.task.controlTaskId");
+        String path="/v1/tasks/"+task+"/trace";
+        assertThat(request("GET",path,null,null).status()).isEqualTo(401);
+        assertThat(request("GET",path,WORKER,null).status()).isEqualTo(403);
+        assertThat(request("GET",path,DENIED,null).status()).isEqualTo(403);
+        assertThat(request("GET",path,OTHER,null).status()).isEqualTo(404);
+        assertThat(request("GET","/v1/tasks/"+other+"/trace",CALLER,null).status()).isEqualTo(404);
+        // Fixture identity is single-tenant; inject same-owner second tenant to exercise query scope.
+        db.update("UPDATE cp_task SET tenant_id='tenant-other',caller_principal_id='agent-01' WHERE control_task_id=?",other);
+        assertThat(request("GET","/v1/tasks/"+other+"/trace",CALLER,null).status()).isEqualTo(404);
+        // Keep only the admitted owner's dispatch claimable for this test.
+        db.update("UPDATE cp_dispatch SET consumed=true WHERE control_task_id=?",other);
+        var lease=request("POST","/v1/worker-leases:acquire",WORKER,null);
+        assertThat(lease.status()).isEqualTo(200);
+        String attempt=lease.field("$.attemptId");
+        var gate=new CountDownLatch(1);
+        try(var pool=Executors.newFixedThreadPool(2)){
+            var writer=pool.submit(()->{gate.await();return request("POST","/v1/executions/"+attempt+"/events",WORKER,
+                completion("trace-event",1,"validated:artifact://trace-secret@v1"));});
+            var reader=pool.submit(()->{
+                gate.await();
+                for(int i=0;i<12;i++){
+                    var trace=request("GET",path,CALLER,null);
+                    assertThat(trace.status()).withFailMessage(trace.body()).isEqualTo(200);
+                    var sections=json.readTree(trace.body()).path("sections");
+                    var head=sections.path("tasks").get(0);
+                    var events=sections.path("taskEvents");
+                    long revision=head.path("revision").asLong();
+                    assertThat(events.get(events.size()-1).path("task_revision").asLong()).isEqualTo(revision);
+                    assertThat(sections.path("tasks").size()).isEqualTo(1);
+                    if(head.path("status").asText().equals("COMPLETED")){
+                        assertThat(sections.path("runtimeReceipts").size()).isEqualTo(1);
+                        assertThat(sections.path("taskArtifacts").size()).isEqualTo(1);
+                        assertThat(sections.path("inboxDeliveries").size()).isEqualTo(1);
+                        assertThat(sections.path("attempts").get(0).path("status").asText()).isEqualTo("SUCCEEDED");
+                    }else{
+                        assertThat(head.path("status").asText()).isEqualTo("RUNNING");
+                        assertThat(sections.path("runtimeReceipts").size()).isZero();
+                        assertThat(sections.path("inboxDeliveries").size()).isZero();
+                    }
+                    assertThat(trace.body()).doesNotContain("trace-secret","other-secret",other);
+                }
+                return true;
+            });
+            gate.countDown();assertThat(writer.get(15,TimeUnit.SECONDS).status()).isEqualTo(200);
+            assertThat(reader.get(15,TimeUnit.SECONDS)).isTrue();
+        }
+        var before=request("GET",path,CALLER,null);
+        assertThat(before.field("$.scope")).isEqualTo("TASK");
+        assertThat(request("GET",path,CALLER,null).body()).isEqualTo(before.body());
+        assertThat(before.field("$.sections.inboxDeliveries[0].acknowledged")).isEqualTo("false");
+        String delivery=before.field("$.sections.inboxDeliveries[0].delivery_id");
+        assertThat(request("POST","/v1/inbox/"+delivery+":ack",CALLER,null).status()).isEqualTo(200);
+        var after=request("GET",path,CALLER,null);
+        assertThat(after.field("$.sections.inboxDeliveries[0].acknowledged")).isEqualTo("true");
+        assertThat(after.field("$.sections.tasks[0].revision")).isEqualTo("3");
+        assertThat(count("cp_runtime_event")).isEqualTo(1);assertThat(count("cp_inbox")).isEqualTo(1);
+    }
+
+    @Test void oversizedTraceFailsClosedRatherThanSilentlyTruncating()throws Exception{
+        String task=request("POST","/v1/tasks",CALLER,submission("bounded-trace","artifact://bounded@v1")).field("$.task.controlTaskId");
+        // Synthetic retained event history only, not a valid execution simulation.
+        db.update("INSERT INTO cp_task_event(control_task_id,task_revision,event_type) SELECT ?,n,'FixtureHistory' FROM generate_series(2,1001) n",task);
+        db.update("UPDATE cp_task SET revision=1001 WHERE control_task_id=?",task);
+        var trace=request("GET","/v1/tasks/"+task+"/trace",CALLER,null);
+        assertThat(trace.status()).isEqualTo(409);
+        assertThat(trace.body()).contains("no partial trace returned").doesNotContain("FixtureHistory");
+        assertThat(count("cp_task_event")).isEqualTo(1001);
+    }
+
     @Test void expiredAttemptCannotAdvanceTask() throws Exception {
         request("POST","/v1/tasks",CALLER,submission("s","artifact://input-01@v1"));
         Resp lease=request("POST","/v1/worker-leases:acquire",WORKER,null);
@@ -637,6 +709,29 @@ class ControlPlaneIntegrationTest {
         assertThat(count("cp_task")).isEqualTo(5);assertThat(count("cp_attempt")).isEqualTo(4);
         assertThat(count("cp_agent_message")).isEqualTo(1);assertThat(count("cp_inbox")).isEqualTo(1);
         assertThat(count("cp_a2a_interaction")).isEqualTo(2);
+        String root=db.queryForObject("SELECT root_task_id FROM cp_graph",String.class);
+        var trace=request("GET","/v1/tasks/"+root+"/trace",CALLER,null);
+        assertThat(trace.status()).withFailMessage(trace.body()).isEqualTo(200);
+        assertThat(trace.field("$.scope")).isEqualTo("GRAPH_ROOT");
+        var body=json.readTree(trace.body());var sections=body.path("sections");
+        assertThat(body.path("graphNodes").size()).isEqualTo(4);
+        assertThat(body.path("graphEdges").size()).isEqualTo(4);
+        assertThat(body.path("graphInputs").size()).isEqualTo(4);
+        assertThat(sections.path("tasks").size()).isEqualTo(5);
+        assertThat(sections.path("attempts").size()).isEqualTo(4);
+        assertThat(sections.path("remoteDispatches").size()).isEqualTo(2);
+        assertThat(sections.path("remoteObservations").size()).isGreaterThanOrEqualTo(4);
+        assertThat(sections.path("inboxDeliveries").size()).isEqualTo(1);
+        assertThat(trace.field("$.sections.agentMessages[0].a2a_task_id")).isEqualTo(id);
+        assertThat(trace.field("$.sections.inboxDeliveries[0].control_task_id")).isEqualTo(root);
+        String child=trace.field("$.sections.remoteDispatches[0].control_task_id");
+        var childTrace=request("GET","/v1/tasks/"+child+"/trace",CALLER,null);
+        assertThat(childTrace.field("$.scope")).isEqualTo("GRAPH_CHILD");
+        assertThat(childTrace.field("$.graph.root_task_id")).isEqualTo(root);
+        assertThat(json.readTree(childTrace.body()).path("sections").path("tasks").size()).isEqualTo(1);
+        assertThat(json.readTree(childTrace.body()).path("graphNodes").size()).isZero();
+        assertThat(request("GET","/v1/tasks/"+root+"/trace",OTHER,null).status()).isEqualTo(404);
+        assertThat(trace.body()).doesNotContain("combined:","graph artifact://","payload_json","message_text","endpoint");
     }
 
     private Resp propose(String goal,String seed,List<Map<String,Object>> evidence,String token)throws Exception{
@@ -872,6 +967,12 @@ class ControlPlaneIntegrationTest {
         assertThat(count("cp_a2a_interaction")).isEqualTo(1);
         assertThat(patch(graph,plan,1,"patch-1",CALLER).field("$.graph.status")).isEqualTo("COMPLETED");
         assertThat(replan(graph,2,CALLER).status()).isEqualTo(409);
+        var trace=request("GET","/v1/tasks/"+root+"/trace",CALLER,null);
+        assertThat(trace.status()).withFailMessage(trace.body()).isEqualTo(200);
+        assertThat(trace.field("$.graph.graph_revision")).isEqualTo("2");
+        assertThat(json.readTree(trace.body()).path("graphRevisions").size()).isEqualTo(2);
+        assertThat(trace.field("$.graphRevisions[1].plan_id")).isEqualTo(plan);
+        assertThat(trace.body()).contains(oldAnalyze,"retired_revision").doesNotContain("proposal_json","snapshot_json","evidence_json");
     }
 
     @Test void concurrentReplansHaveOneWinnerAndCanReplanAgainWithoutRepeatingPrepare()throws Exception{

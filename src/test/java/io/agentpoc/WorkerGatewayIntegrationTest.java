@@ -553,6 +553,18 @@ class WorkerGatewayIntegrationTest {
         assertThat(contents(read(call("GET",ownerFile(owned,DELEGATED_OUTPUT),CALLER,null),Snapshot.class))).isEqualTo("organization agent generated synthetic output");
         assertThat(complete(b,W2,delegated,completed).replayed()).isTrue(); // receipt only; no new result after revoke
         assertThat(count("cp_artifact")).isEqualTo(2);assertThat(count("cp_inbox")).isEqualTo(2);
+        var trace=call("GET","/v1/tasks/"+delegated.lease().controlTaskId()+"/trace",OTHER,null);
+        assertThat(trace.status()).withFailMessage(trace.body()).isEqualTo(200);
+        assertThat(trace.field("$.sections.sessions[0].workspace_id")).isEqualTo(owned.binding().workspaceId());
+        assertThat(trace.field("$.sections.sessions[0].session_id")).isEqualTo(delegated.binding().sessionId());
+        assertThat(trace.field("$.sections.workspaceDelegations[0].delegation_id")).isEqualTo(d.delegationId());
+        assertThat(trace.field("$.sections.workspaceDelegations[0].snapshot_revision")).isEqualTo("2");
+        assertThat(trace.field("$.sections.workspacePromotions[0].revision")).isEqualTo("3");
+        assertThat(trace.field("$.sections.workspaceGrants[0].state")).isEqualTo("PUBLISHED");
+        assertThat(trace.body()).doesNotContain(owned.binding().sessionId(),privateGrant.grantId(),"private.txt",
+            "owner-only synthetic bytes","organization agent generated synthetic output","artifact://sample@v1");
+        assertThat(call("GET","/v1/tasks/"+delegated.lease().controlTaskId()+"/trace",CALLER,null).status()).isEqualTo(404);
+        assertThat(call("GET","/v1/tasks/"+owned.lease().controlTaskId()+"/trace",OTHER,null).status()).isEqualTo(404);
         System.out.println("M14 cross-agent: separate principal and Task, shared v2 scoped seed read, denied private path and onward grant; delegated output v3 owner-visible only.");
     }
     @Test @Timeout(30) void revocationAfterStagingBlocksReadPromotionCompletionAndReclaim()throws Exception{
@@ -784,6 +796,13 @@ class WorkerGatewayIntegrationTest {
         assertThat(sweeps.sweepOnce().resolved()).isEqualTo(1);
         assertThat(finding(task,CALLER).state()).isEqualTo("RESOLVED");
         assertThat(count("cp_task_termination")).isZero();
+        var trace=call("GET","/v1/tasks/"+task+"/trace",CALLER,null);
+        assertThat(trace.status()).withFailMessage(trace.body()).isEqualTo(200);
+        assertThat(trace.field("$.sections.lifecycleFindings[0].state")).isEqualTo("RESOLVED");
+        assertThat(trace.field("$.sections.lifecycleFindings[0].attempt_id")).isEqualTo(l.lease().attemptId());
+        assertThat(trace.field("$.sections.attempts[1].lease_epoch")).isEqualTo("2");
+        assertThat(trace.body()).contains(l.lease().attemptId(),next.lease().attemptId(),next.binding().sessionId());
+
     }
     @Test void sweepReportsRevokedQueuedAndRunningWithoutTerminatingThem()throws Exception{
         task(CALLER,"sweep-owner");var a=register(W1,"owner",DIRECT);var b=register(W2,"delegate",PROCESS);
@@ -860,6 +879,13 @@ class WorkerGatewayIntegrationTest {
         assertThat(sweeps.sweepOnce().reclaimedStages()).isZero();
         assertThat(contents(read(call("GET",ownerFile(p,OUTPUT),CALLER,null),Snapshot.class))).isEqualTo("published retained");
         assertThat(db.queryForObject("SELECT status FROM cp_task WHERE control_task_id=?",String.class,publishedTask)).isEqualTo("COMPLETED");
+        var trace=call("GET","/v1/tasks/"+first+"/trace",CALLER,null);
+        assertThat(trace.status()).withFailMessage(trace.body()).isEqualTo(200);
+        assertThat(trace.field("$.sections.terminations[0].terminal_status")).isEqualTo("CANCELED");
+        assertThat(trace.field("$.sections.workspaceGrants[0].state")).isEqualTo("RECLAIMED");
+        assertThat(trace.field("$.sections.stageGcReceipts[0].grant_id")).isEqualTo(g.grantId());
+        assertThat(trace.field("$.sections.stageGcReceipts[0].byte_length")).isEqualTo(String.valueOf(bytes("unpublished candidate").length));
+        assertThat(trace.body()).doesNotContain(pg.grantId(),og.grantId(),"unpublished candidate","published retained");
         System.out.println("M16 GC: old terminal unreferenced payload reclaimed once; live/recovery and published stages protected; grace period and busy lock respected.");
     }
 }
