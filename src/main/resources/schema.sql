@@ -386,3 +386,8 @@ ALTER TABLE cp_worker_execution_binding ADD CONSTRAINT cp_worker_execution_bindi
 ALTER TABLE cp_worker_execution_binding DROP CONSTRAINT IF EXISTS cp_worker_execution_binding_recovery_mode_check;
 ALTER TABLE cp_worker_execution_binding ADD CONSTRAINT cp_worker_execution_binding_recovery_mode_check
  CHECK(recovery_mode IN ('FRESH','REBUILD_FROM_IMMUTABLE_INPUT','REMOTE_OBSERVE_ONLY'));
+
+-- M11: DSH is another approved local graph Runtime, not a new business capability.
+ALTER TABLE cp_worker_registration DROP CONSTRAINT IF EXISTS cp_worker_registration_runtime_kind_check;
+ALTER TABLE cp_worker_registration ADD CONSTRAINT cp_worker_registration_runtime_kind_check
+ CHECK(runtime_kind IN ('IN_PROCESS_TOOL','JAVA_SUBPROCESS','AGENTSCOPE_HARNESS','A2A_OUTBOUND','DSH_HARNESS'));
