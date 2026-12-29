@@ -1,8 +1,18 @@
 # Enterprise Agent Control Plane｜接口设计 v0.1
 
-**状态：Proposal（待评审）** · 2026-12-29
+**状态：五模块核心原则与 TaskGraph 方向已确认；横向一致性及 PoC 范围待评审** · 2026-12-29
 
 目标：在不预设业务域、编程语言、数据库及 Harness 的情况下，定义员工 Agent、组织 Agent 和异构 Worker 之间可验证的控制面契约。本阶段只确定接口和所有权，不实现服务、部署、模型调用或业务写回。
+
+
+## 模块评审导航
+
+- [01 Identity & Assignment](identity-assignment-v0.1.md)
+- [02 Capability & Registry](capability-registry-v0.1.md)
+- [03 Delegation & Policy](delegation-policy-v0.1.md)
+- [04 Task & Approval](task-approval-v0.1.md) · [TaskGraph 与 A2A 兼容增补](task-graph-a2a-v0.1.md)
+- [05 WorkerBinding & Event](worker-binding-event-v0.1.md)
+- [跨模块一致性评审及最小 PoC 范围](integration-review-poc-v0.1.md)：列出当前草案之间需要收敛的八项接口/状态决策，最终确认前不将候选视为正式实现契约。
 
 ## 1. 平面与信任边界
 
