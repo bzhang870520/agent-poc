@@ -59,13 +59,14 @@ public class GraphService {
         try{return HexFormat.of().formatHex(MessageDigest.getInstance("SHA-256").digest(value.getBytes(StandardCharsets.UTF_8)));}
         catch(Exception e){throw new IllegalStateException(e);}
     }
-    public GraphAdmission admit(Principal caller,CreateGraph request){return admitInternal(caller,request,null);}
+    public GraphAdmission admit(Principal caller,CreateGraph request){return admitInternal(caller,request,null,false);}
     // Only invoked by the independent PlanAdmissionService after compiling and validating a stored proposal.
-    public GraphAdmission admitPlanned(Principal caller,CreateGraph request,PlannedGraph plan){return admitInternal(caller,request,plan);}
-    private GraphAdmission admitInternal(Principal caller,CreateGraph request,PlannedGraph plan){
+    public GraphAdmission admitPlanned(Principal caller,CreateGraph request,PlannedGraph plan){return admitInternal(caller,request,plan,false);}
+    public GraphAdmission admitFromGateway(Principal caller,CreateGraph request){return admitInternal(caller,request,null,true);}
+    private GraphAdmission admitInternal(Principal caller,CreateGraph request,PlannedGraph plan,boolean gateway){
         policy.checkAdmission(caller);
         if(request==null || request.submissionKey()==null || !KEY.matcher(request.submissionKey()).matches()
-                || request.submissionKey().startsWith("internal:") || request.inputArtifactRef()==null
+                || (gateway ? !request.submissionKey().startsWith("internal:a2a:") : request.submissionKey().startsWith("internal:")) || request.inputArtifactRef()==null
                 || !INPUT.matcher(request.inputArtifactRef()).matches()) throw Failure.bad("Invalid graph input or submission key");
         String intent=hash(ROOT+"\n"+VERSION+"\n"+request.inputArtifactRef()+(plan==null?"":"\nplan:"+plan.planId()));
         return tx.execute(s->{

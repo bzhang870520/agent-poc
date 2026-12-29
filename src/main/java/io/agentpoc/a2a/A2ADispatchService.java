@@ -97,7 +97,7 @@ public class A2ADispatchService {
             String message=UUID.randomUUID().toString();
             String payload=json.writeValueAsString(Map.of("message",Map.of("messageId",message,"role","ROLE_USER",
                 "parts",List.of(Map.of("text",work.inputs().getFirst().contents()))),
-                "configuration",Map.of("acceptedOutputModes",List.of("text/plain"))));
+                "configuration",Map.of("acceptedOutputModes",List.of("text/plain"),"returnImmediately",true)));
             db.update("""
                 INSERT INTO cp_a2a_dispatch(control_task_id,tenant_id,peer_id,endpoint,skill_id,capability_version,card_digest,
                 message_id,payload_json,state,revision) VALUES (?,?,?,?,?,?,?,?,?,'UNKNOWN',1)
