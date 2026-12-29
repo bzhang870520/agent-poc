@@ -1,6 +1,6 @@
 # 03｜Delegation & Policy 评审草案
 
-状态：Proposal（待评审）。前置：[Identity & Assignment](identity-assignment-v0.1.md)、[Capability & Registry](capability-registry-v0.1.md)。本模块定义组织授权、Agent 委派与实际执行的治理契约，不选择 IAM/策略引擎、凭证协议或具体业务系统。
+状态：核心原则已确认（2026-12-29），接口候选与验收待细化。前置：[Identity & Assignment](identity-assignment-v0.1.md)、[Capability & Registry](capability-registry-v0.1.md)。本模块定义组织授权、Agent 委派与实际执行的治理契约，不选择 IAM/策略引擎、凭证协议或具体业务系统。
 
 ## ADR-03：授权独立于身份、归属、能力和 Runtime
 
@@ -148,10 +148,10 @@ sequenceDiagram
 | PDP 不可用，执行方尝试使用过期 Grant | 对受控动作失效关闭，不产生副作用 |
 | 两个不同主体调用相同 actionId 或伪造 representedSubject | 作用域隔离，无法借用对方授权，审计实际 actor |
 
-## 待评审的三个原则
+## 已确认的三个原则（2026-12-29）
 
 1. 明确 AS_SELF 与 ON_BEHALF_OF 两种执行身份模式；组织 Agent 有自己的身份与职责，而不是员工权限的简单聚合。
 2. Delegation 是可撤销、约束递减、全链可审计的显式授权；Assignment、Capability、模型决策均不能直接赋权。
 3. PDP 统一决策、多处 PEP 强制执行，尤其真实 Tool/Artifact/目标系统执行点；审批与权限分离，不依赖一次入口检查。
 
-同意后进入 Task & Approval（执行状态、动作审批、重试、可观察恢复）。
+以上三项核心原则已确认；进入 Task & Approval（执行状态、动作审批、重试、可观察恢复）。
