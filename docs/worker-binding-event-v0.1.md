@@ -1,6 +1,6 @@
 # 05｜WorkerBinding & Event 评审草案
 
-状态：Proposal（待评审）。前置模块已确认核心方向：[Identity & Assignment](identity-assignment-v0.1.md)、[Capability & Registry](capability-registry-v0.1.md)、[Delegation & Policy](delegation-policy-v0.1.md)、[Task & Approval](task-approval-v0.1.md)、[TaskGraph 与 A2A 兼容](task-graph-a2a-v0.1.md)。
+状态：核心原则已确认（2026-12-29），接口候选与验收待细化。前置模块已确认核心方向：[Identity & Assignment](identity-assignment-v0.1.md)、[Capability & Registry](capability-registry-v0.1.md)、[Delegation & Policy](delegation-policy-v0.1.md)、[Task & Approval](task-approval-v0.1.md)、[TaskGraph 与 A2A 兼容](task-graph-a2a-v0.1.md)。
 
 ## ADR-05：调度资源与 Agent 身份分离；控制面有事实，执行面有运行状态
 
@@ -174,7 +174,7 @@ EventId 去重范围明确；每个 Attempt 的 producerSequence 与 Task 的单
 | Session/Worker 释放但共享 Workspace 仍被引用 | Workspace 和正式 Artifact 按独立策略保留，不级联删除 |
 | 状态已提交但客户端观察/离线通知断开 | GetTask 或订阅恢复当前状态；逻辑 Inbox 另外验收；不新增 Task/Attempt |
 
-## 待评审的三个原则
+## 已确认的三个原则（2026-12-29）
 
 1. WorkerBinding 连接 TaskNode/Control Task 与具体 Runtime Worker；WorkerType/Harness/资源选择由确定性调度完成，身份与业务授权不由 Worker 决定。
 2. WorkerLease/leaseEpoch 管理执行代际；PermissionEpoch 管理权限代际，两者独立。旧 Worker 不可推进 Task，但外部真实效果可由独立目标端证据对账。
