@@ -44,6 +44,17 @@ jobs:
           package-manager-cache: false
       - name: Acceptance (synthetic data; no model provider)
         run: bash scripts/verify-poc.sh "${{ matrix.database }}"
+      - name: Standalone demo (real harnesses, scripted models)
+        if: matrix.database == 'pg18'
+        run: bash scripts/run-demo.sh both
+      - name: Demo receipts and trace
+        if: matrix.database == 'pg18' && always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: demo-receipts-pg18
+          path: target/m19-demo/
+          if-no-files-found: error
+          retention-days: 7
       - name: Surefire reports
         if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
