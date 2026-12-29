@@ -124,12 +124,13 @@ public class TaskService {
     }
 
     public Optional<Lease> acquire(Principal worker,String profile) {
-        if(managedM1Required&&"m1".equals(profile))throw Failure.forbidden();
-        return acquireFixture(worker,profile);
+        if(managedM1Required&&List.of("m1","graph-v1").contains(profile))throw Failure.forbidden();
+        return acquireFixture(worker,profile,"ANY");
     }
     /** Internal M9 gateway call; transaction joins the gateway's binding transaction. */
-    public Optional<Lease> acquireManagedM1(Principal worker){return acquireFixture(worker,"m1");}
-    private Optional<Lease> acquireFixture(Principal worker,String profile) {
+    public Optional<Lease> acquireManagedM1(Principal worker){return acquireFixture(worker,"m1","ANY");}
+    public Optional<Lease> acquireManagedGraph(Principal worker,boolean remote){return acquireFixture(worker,"graph-v1",remote?"REMOTE":"LOCAL");}
+    private Optional<Lease> acquireFixture(Principal worker,String profile,String route) {
         String binding=switch(profile){
             case "m1" -> FixtureRegistry.BINDING;
             case "graph-v1" -> GraphService.BINDING;
@@ -141,10 +142,12 @@ public class TaskService {
             List<TaskRow> rows = db.query("""
                 SELECT t.* FROM cp_task t JOIN cp_dispatch d USING(control_task_id)
                 WHERE t.tenant_id=? AND t.binding_ref=? AND t.status='ACCEPTED' AND NOT d.consumed
+                AND (?='ANY' OR (?='REMOTE' AND t.capability_id IN ('cap.analyze','cap.validate'))
+                    OR (?='LOCAL' AND t.capability_id IN ('cap.prepare','cap.analyze-local','cap.combine')))
                 AND NOT EXISTS(SELECT 1 FROM cp_graph_node n JOIN cp_plan_node p USING(graph_id,node_id)
                   JOIN cp_planning_catalog c USING(action_id) WHERE n.control_task_id=t.control_task_id AND (n.retired_revision IS NOT NULL OR NOT c.enabled OR c.revision<>p.catalog_revision))
                 ORDER BY d.created_at,t.control_task_id LIMIT 1 FOR UPDATE OF d SKIP LOCKED
-                """,TASK,worker.tenantId(),binding);
+                """,TASK,worker.tenantId(),binding,route,route,route);
             if (rows.isEmpty()) return Optional.empty();
             TaskRow selected = rows.getFirst();
             policy.checkExecution(worker,selected.bindingRef());

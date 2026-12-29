@@ -48,7 +48,7 @@ class ControlPlaneIntegrationTest {
     @Autowired JdbcTemplate db;
 
     private static EmbeddedPostgres startPostgres(){
-        try { return EmbeddedPostgres.builder().start(); }
+        try { return EmbeddedPostgres.builder().setServerConfig("unix_socket_directories","").start(); }
         catch (IOException e) { throw new ExceptionInInitializerError(e); }
     }
 

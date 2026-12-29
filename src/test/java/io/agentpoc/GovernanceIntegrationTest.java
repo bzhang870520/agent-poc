@@ -25,7 +25,7 @@ class GovernanceIntegrationTest {
     private static final EmbeddedPostgres PG=start();
     private static final String A="fixture-agent-a",B="fixture-agent-b",W1="fixture-worker-a",W2="fixture-worker-b",
         H="fixture-employee",P="fixture-approver",DENIED="fixture-denied";
-    private static EmbeddedPostgres start(){try{return EmbeddedPostgres.builder().start();}catch(IOException e){throw new ExceptionInInitializerError(e);}}
+    private static EmbeddedPostgres start(){try{return EmbeddedPostgres.builder().setServerConfig("unix_socket_directories","").start();}catch(IOException e){throw new ExceptionInInitializerError(e);}}
     @DynamicPropertySource static void props(DynamicPropertyRegistry r){
         r.add("spring.datasource.url",()->PG.getJdbcUrl("postgres","postgres"));r.add("spring.datasource.username",()->"postgres");
         r.add("spring.datasource.password",()->"");r.add("poc.caller-token",()->A);r.add("poc.other-token",()->B);

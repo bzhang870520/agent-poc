@@ -1,6 +1,6 @@
 # agent-poc
 
-Enterprise Agent control-plane proof of concept. 当前实现 M0/M1/M2/M3/M4/M5/M6/M7/M8/M9（Worker Gateway 与可替换 Runtime），Java + Spring Boot + PostgreSQL。
+Enterprise Agent control-plane proof of concept. 当前实现 M0/M1/M2/M3/M4/M5/M6/M7/M8/M9/M10（受管 TaskGraph 与 AgentScope Harness Adapter），Java + Spring Boot + PostgreSQL。
 
 - [架构总览](docs/control-plane-v0.1.md)
 - [最小 PoC 范围](docs/integration-review-poc-v0.1.md)
@@ -16,5 +16,7 @@ Enterprise Agent control-plane proof of concept. 当前实现 M0/M1/M2/M3/M4/M5/
 - [M8 入站 A2A、SSE 与 Message Gateway 验收](docs/implementation-m8.md)
 
 - [M9 Worker Gateway、Runtime Adapter 与恢复验收](docs/implementation-m9.md)
+
+- [M10 受管 TaskGraph 与 AgentScope Harness 验收](docs/implementation-m10.md)
 
 本项目使用完全合成数据和 fixture 身份，不可直接用于生产。

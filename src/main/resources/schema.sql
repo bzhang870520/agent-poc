@@ -375,3 +375,14 @@ CREATE TABLE IF NOT EXISTS cp_worker_execution_binding (
     UNIQUE(registration_id,claim_key)
 );
 CREATE INDEX IF NOT EXISTS cp_worker_binding_registration ON cp_worker_execution_binding(registration_id);
+
+-- M10: extend supported runtime/profile and recovery-mode enumerations, preserve M9 rows.
+ALTER TABLE cp_worker_registration DROP CONSTRAINT IF EXISTS cp_worker_registration_runtime_kind_check;
+ALTER TABLE cp_worker_registration ADD CONSTRAINT cp_worker_registration_runtime_kind_check
+ CHECK(runtime_kind IN ('IN_PROCESS_TOOL','JAVA_SUBPROCESS','AGENTSCOPE_HARNESS','A2A_OUTBOUND'));
+ALTER TABLE cp_worker_execution_binding DROP CONSTRAINT IF EXISTS cp_worker_execution_binding_runtime_profile_check;
+ALTER TABLE cp_worker_execution_binding ADD CONSTRAINT cp_worker_execution_binding_runtime_profile_check
+ CHECK(runtime_profile IN ('read-only-validation@1','graph-local@1','graph-a2a@1'));
+ALTER TABLE cp_worker_execution_binding DROP CONSTRAINT IF EXISTS cp_worker_execution_binding_recovery_mode_check;
+ALTER TABLE cp_worker_execution_binding ADD CONSTRAINT cp_worker_execution_binding_recovery_mode_check
+ CHECK(recovery_mode IN ('FRESH','REBUILD_FROM_IMMUTABLE_INPUT','REMOTE_OBSERVE_ONLY'));

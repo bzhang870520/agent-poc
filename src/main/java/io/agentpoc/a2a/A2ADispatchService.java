@@ -33,7 +33,7 @@ public class A2ADispatchService {
         }
     }
     private record Attempt(String id,String task,String worker,String tenant,String capability,String version,String seed,
-                           String binding,long epoch,boolean live,boolean journalEnabled,String attemptStatus,String taskStatus,long taskRevision) {}
+                           String binding,long epoch,boolean live,boolean journalEnabled,String recoveryMode,String attemptStatus,String taskStatus,long taskRevision) {}
     private final JdbcTemplate db;
     private final TransactionTemplate tx;
     private final GraphService graphs;
@@ -46,7 +46,7 @@ public class A2ADispatchService {
         r.getString("endpoint"),r.getString("skill_id"),r.getString("capability_version"),r.getString("card_digest"),
         r.getString("message_id"),r.getString("state"),r.getLong("revision"),r.getString("remote_task_id"),
         r.getString("context_id"),r.getString("remote_state"),r.getString("response_kind"),r.getString("result"),false,null);
-    private Attempt lock(Principal worker,String id,long epoch,boolean requireLive) {
+    private Attempt lock(Principal worker,String id,long epoch,boolean requireLive,String registration) {
         // Match TaskService completion lock order: attempt, then child task.
         if(db.query("SELECT attempt_id FROM cp_attempt WHERE attempt_id=? FOR UPDATE",(r,n)->r.getString(1),id).isEmpty())throw Failure.missing();
         Attempt a=db.query("""
@@ -55,10 +55,26 @@ public class A2ADispatchService {
             FROM cp_attempt a JOIN cp_task t USING(control_task_id) WHERE a.attempt_id=? FOR UPDATE OF t
             """,(r,n)->new Attempt(id,r.getString("control_task_id"),r.getString("worker_id"),r.getString("tenant_id"),
                 r.getString("capability_id"),r.getString("capability_version"),r.getString("input_artifact_ref"),r.getString("binding_ref"),
-                r.getLong("lease_epoch"),r.getBoolean("live"),r.getBoolean("a2a_journal_enabled"),r.getString("status"),r.getString("task_status"),r.getLong("task_revision")),id)
+                r.getLong("lease_epoch"),r.getBoolean("live"),r.getBoolean("a2a_journal_enabled"),null,r.getString("status"),r.getString("task_status"),r.getLong("task_revision")),id)
             .stream().findFirst().orElseThrow(Failure::missing);
         if(!worker.tenantId().equals(a.tenant())||!worker.principalId().equals(a.worker()))throw Failure.missing();
         policy.checkExecution(worker,a.binding());
+        var bindings=db.query("SELECT registration_id,runtime_profile,recovery_mode FROM cp_worker_execution_binding WHERE attempt_id=?",
+            (r,n)->List.of(r.getString(1),r.getString(2),r.getString(3)),id);
+        if(bindings.isEmpty()){
+            if(registration!=null)throw Failure.forbidden();
+        }else{
+            var b=bindings.getFirst();
+            if(!requireLive||!b.get(0).equals(registration)||!"graph-a2a@1".equals(b.get(1)))throw Failure.forbidden();
+            if(!Boolean.TRUE.equals(db.queryForObject("""
+                SELECT EXISTS(SELECT 1 FROM cp_worker_registration r JOIN cp_worker_slot s
+                  ON r.tenant_id=s.tenant_id AND r.worker_id=s.worker_id
+                  WHERE r.registration_id=? AND r.tenant_id=? AND r.worker_id=?
+                    AND s.current_registration_id=r.registration_id AND r.expires_at>clock_timestamp())
+                """,Boolean.class,registration,worker.tenantId(),worker.principalId())))throw Failure.conflict("Worker registration is stale");
+            a=new Attempt(a.id(),a.task(),a.worker(),a.tenant(),a.capability(),a.version(),a.seed(),a.binding(),a.epoch(),a.live(),
+                a.journalEnabled(),b.get(2),a.attemptStatus(),a.taskStatus(),a.taskRevision());
+        }
         if(!GraphService.BINDING.equals(a.binding())||!GraphService.remote(a.capability()))throw Failure.bad("Not a remote graph execution");
         if(epoch!=a.epoch()||!"RUNNING".equals(a.taskStatus())||
                 (requireLive?(!"RUNNING".equals(a.attemptStatus())||!a.live()):!Set.of("RUNNING","EXPIRED").contains(a.attemptStatus())))
@@ -75,14 +91,14 @@ public class A2ADispatchService {
         db.update("INSERT INTO cp_a2a_observation(control_task_id,revision,attempt_id,source,digest) VALUES (?,?,?,?,?)",
             a.task(),revision,a.id(),source,digest);
     }
-    public Dispatch get(Principal worker,String attempt,long epoch) {
-        return tx.execute(s->required(lock(worker,attempt,epoch,true).task()));
+    public Dispatch get(Principal worker,String attempt,long epoch,String registration) {
+        return tx.execute(s->required(lock(worker,attempt,epoch,true,registration).task()));
     }
-    public Dispatch begin(Principal worker,String attempt,Begin b) {
+    public Dispatch begin(Principal worker,String attempt,Begin b,String registration) {
         if(b==null||!endpoint(b.endpoint())||b.cardDigest()==null||!b.cardDigest().matches("[a-f0-9]{64}"))
             throw Failure.bad("Invalid peer binding");
         return tx.execute(s->{
-            Attempt a=lock(worker,attempt,b.leaseEpoch(),true);
+            Attempt a=lock(worker,attempt,b.leaseEpoch(),true,registration);
             if(!GraphService.peer(a.capability()).equals(b.peerId())||!GraphService.skill(a.capability()).equals(b.skillId())||
                     !a.version().equals(b.capabilityVersion()))throw Failure.bad("Incompatible peer");
             Dispatch prior=row(a.task());
@@ -90,6 +106,7 @@ public class A2ADispatchService {
                 if(!prior.endpoint().equals(b.endpoint())||!prior.cardDigest().equals(b.cardDigest()))throw Failure.conflict("Peer binding is immutable");
                 return prior; // Never issue a second send permit, even for the same worker.
             }
+            if("REMOTE_OBSERVE_ONLY".equals(a.recoveryMode()))throw Failure.conflict("Observation-only binding cannot issue SEND");
             if(!a.journalEnabled())throw Failure.conflict("Pre-M7 attempt has no provable dispatch history");
             graphs.checkCurrentCapability(a.task());
             GraphWork work=graphs.work(a.task());
@@ -143,11 +160,11 @@ public class A2ADispatchService {
         if(!artifacts.isArray()||artifacts.size()!=1||!id(val(artifacts.get(0),"artifactId")))throw Failure.bad("Expected one artifact");
         return new Observed("COMPLETED",task,context,state,"TASK",validText(artifacts.get(0).path("parts")));
     }
-    public Dispatch observe(Principal worker,String attempt,Observe o) {
+    public Dispatch observe(Principal worker,String attempt,Observe o,String registration) {
         if(o==null||o.responseJson()==null||o.responseJson().length()>65536||o.source()==null||!Set.of("SEND","GET").contains(o.source())||o.expectedRevision()<1||o.expectedRevision()==Long.MAX_VALUE)
             throw Failure.bad("Invalid observation");
         try{return tx.execute(s->{
-            Attempt a=lock(worker,attempt,o.leaseEpoch(),true);
+            Attempt a=lock(worker,attempt,o.leaseEpoch(),true,registration);
             Dispatch prior=required(a.task());
             String digest=GraphService.hash(o.responseJson());
             var replay=db.query("SELECT digest,source FROM cp_a2a_observation WHERE control_task_id=? AND revision=?",
@@ -175,7 +192,7 @@ public class A2ADispatchService {
     public Lease recover(Principal worker,String attempt,Recover r){
         if(r==null)throw Failure.bad("Lease epoch required");
         return tx.execute(s->{
-            Attempt a=lock(worker,attempt,r.leaseEpoch(),false);
+            Attempt a=lock(worker,attempt,r.leaseEpoch(),false,null);
             Dispatch d=required(a.task());
             if(a.live()||!Set.of("KNOWN","COMPLETED").contains(d.state()))throw Failure.conflict("Recovery requires expired lease and known remote outcome");
             long epoch=a.epoch()+1,rev=a.taskRevision()+1;

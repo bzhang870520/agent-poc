@@ -22,11 +22,11 @@ import static org.assertj.core.api.Assertions.assertThat;
 @SpringBootTest(webEnvironment=SpringBootTest.WebEnvironment.RANDOM_PORT)
 class EmbabelPlannerIntegrationTest {
     private static final EmbeddedPostgres PG=start();
-    private static EmbeddedPostgres start(){try{return EmbeddedPostgres.builder().start();}catch(IOException e){throw new ExceptionInInitializerError(e);}}
+    private static EmbeddedPostgres start(){try{return EmbeddedPostgres.builder().setServerConfig("unix_socket_directories","").start();}catch(IOException e){throw new ExceptionInInitializerError(e);}}
     @DynamicPropertySource static void configure(DynamicPropertyRegistry r){
         r.add("spring.datasource.url",()->PG.getJdbcUrl("postgres","postgres"));r.add("spring.datasource.username",()->"postgres");
         r.add("spring.datasource.password",()->"");r.add("poc.caller-token",()->"embabel-caller");r.add("poc.other-token",()->"embabel-other");
-        r.add("poc.worker-token",()->"embabel-worker");r.add("poc.denied-token",()->"embabel-denied");r.add("poc.openai.enabled",()->false);
+        r.add("poc.worker-token",()->"embabel-worker");r.add("poc.worker-gateway.required",()->false);r.add("poc.denied-token",()->"embabel-denied");r.add("poc.openai.enabled",()->false);
     }
     @AfterAll static void close()throws IOException{PG.close();}
     @Autowired ObjectMapper json;@Autowired JdbcTemplate db;@LocalServerPort int port;
