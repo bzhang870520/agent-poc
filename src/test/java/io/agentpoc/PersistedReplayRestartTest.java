@@ -8,6 +8,7 @@ import io.agentpoc.worker.WorkspaceContract;
 import io.agentpoc.worker.WorkspaceContract.*;
 import io.agentpoc.worker.WorkspaceDelegationContract.*;
 import io.agentpoc.task.TaskLifecycleService.*;
+import io.agentpoc.lifecycle.LifecycleSweepService;
 import io.agentpoc.worker.WorkspaceFileLayer;
 import io.agentpoc.worker.JavaSubprocessRuntime;
 import io.agentpoc.a2a.A2ADispatchService.*;
@@ -570,6 +571,56 @@ class PersistedReplayRestartTest {
                 assertThat(db.queryForObject("SELECT count(*) FROM cp_task_termination",Long.class)).isEqualTo(1);
                 assertThat(db.queryForObject("SELECT count(*) FROM cp_artifact",Long.class)).isZero();
                 assertThat(db.queryForObject("SELECT count(*) FROM cp_inbox",Long.class)).isZero();
+            }
+        }
+    }
+
+    @Test void optInScheduledSweepReclaimsOldStageAndFindsLostLeaseAcrossRestarts()throws Exception{
+        try(var pg=EmbeddedPostgres.builder().setServerConfig("unix_socket_directories","").start()){
+            String grantId,staleTask;
+            try(var first=start(pg,true)){
+                var json=first.getBean(ObjectMapper.class);var db=first.getBean(JdbcTemplate.class);
+                assertThat(request(first,"POST","/v1/tasks",CALLER,json.writeValueAsString(new CreateTask("cap.validate-artifact","1.0.0","artifact://sample@v1","sweep-stage"))).code()).isEqualTo(201);
+                var reg=request(first,"POST","/v1/worker-gateway/registrations",WORKER,json.writeValueAsString(new Register("sweep-restart",WorkerGateway.DIRECT,WorkerGateway.VERSION)));
+                String prefix="/v1/worker-gateway/registrations/"+reg.field("$.registrationId");
+                var claim=request(first,"POST",prefix+"/leases:acquire",WORKER,json.writeValueAsString(new Claim("sweep-stage")));
+                var l=json.readValue(claim.body(),ManagedLease.class);
+                var granted=request(first,"POST","/v1/workspaces/"+l.binding().workspaceId()+"/write-grants",CALLER,
+                    json.writeValueAsString(new GrantRequest(l.lease().attemptId(),1,1,"outputs/sweep.txt")));
+                var g=json.readValue(granted.body(),Grant.class);grantId=g.grantId();
+                try(var layer=new WorkspaceFileLayer(l)){
+                    var stage=layer.stage(g,"old orphan bytes".getBytes(java.nio.charset.StandardCharsets.UTF_8));
+                    assertThat(request(first,"POST",prefix+"/leases/"+l.lease().attemptId()+"/workspace/stage",WORKER,json.writeValueAsString(stage)).code()).isEqualTo(200);
+                }
+                assertThat(request(first,"POST","/v1/tasks/"+l.lease().controlTaskId()+":cancel",CALLER,json.writeValueAsString(new Cancel("cancel-for-sweep",2))).code()).isEqualTo(200);
+                db.update("UPDATE cp_workspace_stage SET created_at=clock_timestamp()-interval '2 days' WHERE grant_id=?",grantId);
+                db.update("UPDATE cp_task_event SET accepted_at=clock_timestamp()-interval '2 days' WHERE control_task_id=? AND task_revision=3",l.lease().controlTaskId());
+                var secondTask=request(first,"POST","/v1/tasks",CALLER,json.writeValueAsString(new CreateTask("cap.validate-artifact","1.0.0","artifact://sample@v1","sweep-stale")));
+                staleTask=secondTask.field("$.task.controlTaskId");
+                var stale=request(first,"POST",prefix+"/leases:acquire",WORKER,json.writeValueAsString(new Claim("stale")));
+                var staleLease=json.readValue(stale.body(),ManagedLease.class);
+                db.update("UPDATE cp_attempt SET expires_at=clock_timestamp()-interval '1 second' WHERE attempt_id=?",staleLease.lease().attemptId());
+                assertThat(db.queryForObject("SELECT count(*) FROM cp_lifecycle_finding",Long.class)).isZero();
+                assertThat(db.queryForObject("SELECT count(*) FROM cp_workspace_stage_gc",Long.class)).isZero();
+            }
+            // Real scheduled callback on the restarted application, not a test call to sweepOnce().
+            try(var scheduled=SpringApplication.run(ControlPlaneApplication.class,"--server.port=0","--spring.main.banner-mode=off",
+                "--spring.datasource.url="+pg.getJdbcUrl("postgres","postgres"),"--spring.datasource.username=postgres","--spring.datasource.password=",
+                "--poc.caller-token="+CALLER,"--poc.other-token=restart-fixture-other","--poc.worker-token="+WORKER,"--poc.denied-token=restart-fixture-denied",
+                "--poc.lifecycle.sweep.enabled=true","--poc.lifecycle.sweep.interval-ms=100")){
+                var db=scheduled.getBean(JdbcTemplate.class);long deadline=System.nanoTime()+java.util.concurrent.TimeUnit.SECONDS.toNanos(8);
+                while(System.nanoTime()<deadline&&(db.queryForObject("SELECT count(*) FROM cp_workspace_stage_gc",Long.class)!=1||
+                    db.queryForObject("SELECT count(*) FROM cp_lifecycle_finding",Long.class)!=1))Thread.sleep(50);
+                assertThat(db.queryForObject("SELECT count(*) FROM cp_workspace_stage_gc",Long.class)).isEqualTo(1);
+                assertThat(db.queryForObject("SELECT classification FROM cp_lifecycle_finding WHERE control_task_id=?",String.class,staleTask)).isEqualTo("LOCAL_RECOVERY_CANDIDATE");
+                assertThat(db.queryForObject("SELECT status FROM cp_task WHERE control_task_id=?",String.class,staleTask)).isEqualTo("RUNNING");
+            }
+            try(var third=start(pg,true)){
+                var db=third.getBean(JdbcTemplate.class);
+                assertThat(db.queryForObject("SELECT count(*) FROM cp_workspace_stage WHERE grant_id=?",Long.class,grantId)).isZero();
+                assertThat(db.queryForObject("SELECT count(*) FROM cp_workspace_stage_gc WHERE grant_id=?",Long.class,grantId)).isEqualTo(1);
+                assertThat(request(third,"GET","/v1/tasks/"+staleTask+"/lifecycle-finding",CALLER,null).field("$.state")).isEqualTo("ACTIVE");
+                assertThat(third.getBean(LifecycleSweepService.class).sweepOnce().reclaimedStages()).isZero();
             }
         }
     }

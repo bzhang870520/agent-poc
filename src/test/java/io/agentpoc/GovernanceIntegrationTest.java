@@ -3,6 +3,7 @@ package io.agentpoc;
 import com.jayway.jsonpath.JsonPath;
 import io.zonky.test.db.postgres.embedded.EmbeddedPostgres;
 import io.agentpoc.domain.Contracts.Lease;
+import io.agentpoc.lifecycle.LifecycleSweepService;
 import tools.jackson.databind.ObjectMapper;
 import org.junit.jupiter.api.*;
 import org.springframework.beans.factory.annotation.Autowired;
@@ -32,7 +33,7 @@ class GovernanceIntegrationTest {
         r.add("poc.worker-token",()->W1);r.add("poc.worker-b-token",()->W2);r.add("poc.employee-token",()->H);
         r.add("poc.approver-token",()->P);r.add("poc.denied-token",()->DENIED);
     }
-    @Autowired ObjectMapper json;@Autowired JdbcTemplate db;@LocalServerPort int port;
+    @Autowired ObjectMapper json;@Autowired JdbcTemplate db;@Autowired LifecycleSweepService sweeps;@LocalServerPort int port;
     private final HttpClient http=HttpClient.newBuilder().connectTimeout(Duration.ofSeconds(5)).build();
     @BeforeEach void clean(){
         db.execute("TRUNCATE cp_task,cp_delegation,cp_governance_audit CASCADE");
@@ -167,6 +168,9 @@ class GovernanceIntegrationTest {
         Resp unknown=apply(l,W1,true);
         assertThat(unknown.code()).withFailMessage(unknown.body()).isEqualTo(202);
         assertThat(unknown.field("$.taskStatus")).isEqualTo("RECONCILING");
+        sweeps.sweepOnce();
+        assertThat(get("/v1/tasks/"+a.task()+"/lifecycle-finding",B).field("$.classification")).isEqualTo("GOVERNED_RECONCILIATION_REQUIRED");
+        assertThat(get("/v1/tasks/"+a.task()+"/lifecycle-finding",B).field("$.state")).isEqualTo("ACTIVE");
         long taskRevision=db.queryForObject("SELECT revision FROM cp_task WHERE control_task_id=?",Long.class,a.task());
         assertThat(post("/v1/tasks/"+a.task()+":cancel",B,Map.of("operationKey","not-an-undo","expectedRevision",taskRevision)).code()).isEqualTo(409);
         assertThat(db.queryForObject("SELECT status FROM cp_task WHERE control_task_id=?",String.class,a.task())).isEqualTo("RECONCILING");
@@ -180,6 +184,8 @@ class GovernanceIntegrationTest {
         var done=post("/v1/governed-tasks/"+a.task()+":reconcile",B,null);
         assertThat(done.code()).withFailMessage(done.body()).isEqualTo(200);
         assertThat(done.field("$.taskStatus")).isEqualTo("COMPLETED");
+        sweeps.sweepOnce();
+        assertThat(get("/v1/tasks/"+a.task()+"/lifecycle-finding",B).field("$.state")).isEqualTo("RESOLVED");
         String receipt=done.field("$.targetReceiptId");
         assertThat(post("/v1/governed-tasks/"+a.task()+":reconcile",B,null).field("$.targetReceiptId")).isEqualTo(receipt);
         assertThat(count("fixture_target_receipt")).isEqualTo(1);
@@ -220,5 +226,17 @@ class GovernanceIntegrationTest {
         }
         assertThat(version()).isEqualTo(2);assertThat(count("fixture_target_receipt")).isEqualTo(1);
         assertThat(count("cp_inbox")).isEqualTo(1);
+    }
+
+    @Test void sweepDoesNotTreatLiveDispatchedGovernedAttemptAsUnknownUntilLeaseExpires()throws Exception{
+        Chain c=grant();Action a=submit(c,"dispatched-sweep",1,"fixture");approve(a);Lease l=claim(W1);
+        // Model the journal's dispatched-but-not-yet-acknowledged interval, without sending an external write.
+        db.update("UPDATE cp_governed_action SET status='DISPATCHED',dispatched_attempt_id=? WHERE task_id=?",l.attemptId(),a.task());
+        assertThat(sweeps.sweepOnce().changed()).isZero();
+        assertThat(get("/v1/tasks/"+a.task()+"/lifecycle-finding",B).code()).isEqualTo(404);
+        expire(l);
+        assertThat(sweeps.sweepOnce().changed()).isEqualTo(1);
+        assertThat(get("/v1/tasks/"+a.task()+"/lifecycle-finding",B).field("$.classification")).isEqualTo("GOVERNED_RECONCILIATION_REQUIRED");
+        assertThat(version()).isEqualTo(1);assertThat(count("fixture_target_receipt")).isZero();
     }
 }

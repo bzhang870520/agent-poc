@@ -7,6 +7,8 @@ import io.agentpoc.worker.*;
 import io.agentpoc.worker.WorkerGateway.*;
 import io.agentpoc.worker.CheckpointContract.*;
 import io.agentpoc.worker.WorkspaceContract.*;
+import io.agentpoc.lifecycle.LifecycleSweepService;
+import io.agentpoc.task.TaskLifecycleService.Cancel;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import io.zonky.test.db.postgres.embedded.EmbeddedPostgres;
 import org.junit.jupiter.api.Test;
@@ -204,6 +206,30 @@ class AgentScopeHarnessIntegrationTest {
             assertThat(call(ctx,"GET",checkpointPath(replacement)+"?leaseEpoch=2",W3,null).status()).isEqualTo(409);
             var fresh=new AgentScopeHarnessRuntime().runWithEvidence(replacement);
             assertThat(fresh.result()).isEqualTo(before.result());assertThat(fresh.toolCalls()).isEqualTo(1);
+        }
+    }
+
+    @Test void gcConservativelyRetainsStageOfSessionWithActualNativeCheckpoint()throws Exception{
+        try(var pg=EmbeddedPostgres.builder().setServerConfig("unix_socket_directories","").start();var ctx=start(pg)){
+            String root=admit(ctx,"native-gc");var r=register(ctx,"native-gc");var l=acquire(ctx,r);
+            var e=new AgentScopeCheckpointRuntime(ctx.getBean(ObjectMapper.class)).checkpoint(l);
+            var checkpoint=read(ctx,call(ctx,"POST",checkpointPath(l),W3,publish(l,e)),Descriptor.class);
+            var g=read(ctx,call(ctx,"POST","/v1/workspaces/"+l.binding().workspaceId()+"/write-grants",CALLER,
+                new GrantRequest(l.lease().attemptId(),1,l.binding().workspaceRevision(),"outputs/checkpoint-stage.txt")),Grant.class);
+            try(var layer=new WorkspaceFileLayer(l)){
+                var staged=layer.stage(g,"native session evidence candidate".getBytes(java.nio.charset.StandardCharsets.UTF_8));
+                String route=BASE+"/"+r.registrationId()+"/leases/"+l.lease().attemptId()+"/workspace/stage";
+                read(ctx,call(ctx,"POST",route,W3,staged),Stage.class);
+            }
+            var db=ctx.getBean(JdbcTemplate.class);long rev=db.queryForObject("SELECT revision FROM cp_task WHERE control_task_id=?",Long.class,root);
+            assertThat(call(ctx,"POST","/v1/tasks/"+root+":cancel",CALLER,new Cancel("native-gc-cancel",rev)).status()).isEqualTo(200);
+            db.update("UPDATE cp_workspace_stage SET created_at=clock_timestamp()-interval '2 days' WHERE grant_id=?",g.grantId());
+            db.update("UPDATE cp_task_event SET accepted_at=clock_timestamp()-interval '2 days' WHERE control_task_id=? AND task_revision=(SELECT revision FROM cp_task WHERE control_task_id=?)",
+                l.lease().controlTaskId(),l.lease().controlTaskId());
+            assertThat(ctx.getBean(LifecycleSweepService.class).sweepOnce().reclaimedStages()).isZero();
+            assertThat(db.queryForObject("SELECT count(*) FROM cp_workspace_stage WHERE grant_id=?",Long.class,g.grantId())).isEqualTo(1);
+            assertThat(db.queryForObject("SELECT content_digest FROM cp_session_checkpoint WHERE checkpoint_id=?",String.class,checkpoint.checkpointId())).isEqualTo(checkpoint.contentDigest());
+            assertThat(db.queryForObject("SELECT count(*) FROM cp_workspace_stage_gc",Long.class)).isZero();
         }
     }
 }

@@ -14,6 +14,8 @@ import io.agentpoc.worker.WorkerGateway.*;
 import io.agentpoc.worker.WorkspaceContract.*;
 import io.agentpoc.worker.WorkspaceDelegationContract.*;
 import io.agentpoc.task.TaskLifecycleService.*;
+import io.agentpoc.lifecycle.LifecycleSweepService;
+import io.agentpoc.lifecycle.LifecycleSweepService.*;
 import java.util.concurrent.atomic.AtomicReference;
 import java.nio.file.Files;
 import io.zonky.test.db.postgres.embedded.EmbeddedPostgres;
@@ -47,7 +49,7 @@ class WorkerGatewayIntegrationTest {
         r.add("poc.worker-remote-token",()->W4);r.add("poc.worker-token",()->W1);r.add("poc.worker-b-token",()->W2);r.add("poc.openai.enabled",()->false);
         r.add("poc.worker-gateway.required",()->true);
     }
-    @Autowired JdbcTemplate db;@Autowired ObjectMapper json;@LocalServerPort int port;
+    @Autowired JdbcTemplate db;@Autowired ObjectMapper json;@Autowired LifecycleSweepService sweeps;@LocalServerPort int port;
     final HttpClient http=HttpClient.newHttpClient();
     @BeforeEach void clear(){db.execute("TRUNCATE cp_task,cp_plan_proposal,cp_workspace,cp_worker_slot CASCADE");}
     @AfterAll static void close()throws IOException{PG.close();}
@@ -294,6 +296,8 @@ class WorkerGatewayIntegrationTest {
             assertThat(call("GET",legacy+"?leaseEpoch=1",W4,null).status()).isEqualTo(403);
             assertThat(post(legacy+":recover",W4,new A2ADispatchService.Recover(1)).status()).isEqualTo(403);
             expireReg(remote);
+            sweeps.sweepOnce();
+            assertThat(read(call("GET","/v1/tasks/"+first.lease().controlTaskId()+"/lifecycle-finding",CALLER,null),Finding.class).classification()).isEqualTo("REMOTE_OBSERVE_CANDIDATE");
             var next=register(W4,"remote-restart",REMOTE);
             var rebound=reclaim(next,W4,"recover-remote",first);
             assertThat(rebound.binding().recoveryMode()).isEqualTo("REMOTE_OBSERVE_ONLY");
@@ -331,7 +335,10 @@ class WorkerGatewayIntegrationTest {
             Assertions.assertThrows(IOException.class,()->remoteClient(remote).advance(attempt.lease(),peer.peer()));
             assertThat(peer.sends).hasValue(1);
             assertThat(remoteClient(remote).advance(attempt.lease(),peer.peer())).isEmpty();assertThat(peer.sends).hasValue(1);
-            expireReg(remote);var next=register(W4,"after-unknown",REMOTE);
+            expireReg(remote);
+            sweeps.sweepOnce();
+            assertThat(read(call("GET","/v1/tasks/"+attempt.lease().controlTaskId()+"/lifecycle-finding",CALLER,null),Finding.class).classification()).isEqualTo("REMOTE_RECONCILIATION_REQUIRED");
+            var next=register(W4,"after-unknown",REMOTE);
             assertThat(post(path(next)+"/leases:reclaim",W4,new Reclaim("unsafe",attempt.lease().attemptId(),1)).status()).isEqualTo(409);
             assertThat(count("cp_attempt")).isEqualTo(2);assertThat(count("cp_a2a_interaction")).isZero();
             String root=db.queryForObject("SELECT root_task_id FROM cp_graph",String.class);
@@ -756,5 +763,103 @@ class WorkerGatewayIntegrationTest {
         assertThat(result.fencedAttempts()).isEqualTo(1);assertThat(result.canceledChildren()).isEqualTo(1);
         assertThat(post(attemptPath(a,l)+"/events",W1,new InProcessToolRuntime().execute(l)).status()).isEqualTo(409);
         assertThat(count("cp_artifact")).isZero();assertThat(count("cp_inbox")).isZero();
+    }
+
+    private Finding finding(String task,String caller)throws Exception{
+        return read(call("GET","/v1/tasks/"+task+"/lifecycle-finding",caller,null),Finding.class);
+    }
+    @Test void sweepRecordsRecoverableLeaseWithoutChangingTaskThenResolvesAfterExplicitRecovery()throws Exception{
+        String task=task(CALLER,"sweep-local");var a=register(W1,"sweep-local",DIRECT);var b=register(W2,"sweep-next",PROCESS);
+        var l=acquire(a,W1,"sweep");expireReg(a);
+        long rev=revision(task);
+        var first=sweeps.sweepOnce();assertThat(first.changed()).isEqualTo(1);
+        var observed=finding(task,CALLER);
+        assertThat(observed.classification()).isEqualTo("LOCAL_RECOVERY_CANDIDATE");assertThat(observed.state()).isEqualTo("ACTIVE");
+        assertThat(observed.attemptId()).isEqualTo(l.lease().attemptId());assertThat(observed.taskRevision()).isEqualTo(rev);
+        assertThat(call("GET","/v1/tasks/"+task+"/lifecycle-finding",OTHER,null).status()).isEqualTo(404);
+        assertThat(revision(task)).isEqualTo(rev);assertThat(count("cp_attempt")).isEqualTo(1);
+        assertThat(db.queryForObject("SELECT status FROM cp_attempt WHERE attempt_id=?",String.class,l.lease().attemptId())).isEqualTo("RUNNING");
+        assertThat(sweeps.sweepOnce().changed()).isZero();assertThat(count("cp_lifecycle_finding")).isEqualTo(1);
+        var next=reclaim(b,W2,"sweep-recover",l);assertThat(next.lease().leaseEpoch()).isEqualTo(2);
+        assertThat(sweeps.sweepOnce().resolved()).isEqualTo(1);
+        assertThat(finding(task,CALLER).state()).isEqualTo("RESOLVED");
+        assertThat(count("cp_task_termination")).isZero();
+    }
+    @Test void sweepReportsRevokedQueuedAndRunningWithoutTerminatingThem()throws Exception{
+        task(CALLER,"sweep-owner");var a=register(W1,"owner",DIRECT);var b=register(W2,"delegate",PROCESS);
+        var owner=acquire(a,W1,"owner");complete(a,W1,owner,new InProcessToolRuntime().execute(owner));
+        var d=delegate(owner,"sweep-revoke",1,WorkspaceContract.SEED,DELEGATED_OUTPUT);
+        var running=admitDelegate(owner,d,"sweep-running");var l=acquire(b,W2,"running");
+        var queued=admitDelegate(owner,d,"sweep-queued");
+        String t1=running.admission().task().controlTaskId(),t2=queued.admission().task().controlTaskId();
+        read(post(delegationRoute(owner,d)+":revoke",CALLER,null),Delegation.class);
+        assertThat(sweeps.sweepOnce().changed()).isEqualTo(2);
+        assertThat(finding(t1,OTHER).classification()).isEqualTo("WORKSPACE_AUTHORITY_LOST");
+        assertThat(finding(t2,OTHER).attemptId()).isNull();
+        assertThat(finding(t2,OTHER).classification()).isEqualTo("WORKSPACE_AUTHORITY_LOST");
+        assertThat(call("GET","/v1/tasks/"+t1,CALLER,null).status()).isEqualTo(404);
+        assertThat(call("GET","/v1/tasks/"+t1,OTHER,null).field("$.status")).isEqualTo("RUNNING");
+        assertThat(call("GET","/v1/tasks/"+t2,OTHER,null).field("$.status")).isEqualTo("ACCEPTED");
+        assertThat(count("cp_task_termination")).isZero();
+        read(post("/v1/tasks/"+t1+":dispose",OTHER,new Dispose("dispose-live",2,"WORKSPACE_AUTHORITY_LOST")),Receipt.class);
+        read(post("/v1/tasks/"+t2+":dispose",OTHER,new Dispose("dispose-queued",1,"WORKSPACE_AUTHORITY_LOST")),Receipt.class);
+        assertThat(sweeps.sweepOnce().resolved()).isEqualTo(2);
+        assertThat(finding(t1,OTHER).state()).isEqualTo("RESOLVED");
+    }
+    private void ageStage(Grant g,boolean terminal){
+        db.update("UPDATE cp_workspace_stage SET created_at=clock_timestamp()-interval '2 days' WHERE grant_id=?",g.grantId());
+        if(terminal)db.update("UPDATE cp_task_event SET accepted_at=clock_timestamp()-interval '2 days' WHERE control_task_id=? AND task_revision=(SELECT revision FROM cp_task WHERE control_task_id=?)",g.controlTaskId(),g.controlTaskId());
+    }
+    @Test @Timeout(30) void referenceAwareGcWaitsForTerminalGraceSkipsBusyAndCollectsExactlyOnce()throws Exception{
+        String first=task(CALLER,"gc-unpublished");var a=register(W1,"gc-a",DIRECT);var b=register(W2,"gc-b",PROCESS);
+        var l=acquire(a,W1,"unpublished");var g=grant(l,OUTPUT);
+        StageRequest stage;
+        try(var layer=new WorkspaceFileLayer(l)){stage=layer.stage(g,bytes("unpublished candidate"));read(post(workspace(a,l)+"/stage",W1,stage),Stage.class);}
+        ageStage(g,false);
+        assertThat(sweeps.sweepOnce().reclaimedStages()).isZero(); // even old live stage
+        cancelTask(first,CALLER,"cancel-stage",2);
+        assertThat(sweeps.sweepOnce().reclaimedStages()).isZero(); // terminal grace still running
+        ageStage(g,true);
+        // Hold the source attempt row across scan: collector must not block or guess.
+        try(var conn=db.getDataSource().getConnection()){
+            conn.setAutoCommit(false);
+            try(var stmt=conn.prepareStatement("SELECT attempt_id FROM cp_attempt WHERE attempt_id=? FOR UPDATE")){
+                stmt.setString(1,l.lease().attemptId());stmt.executeQuery();
+                assertThat(sweeps.sweepOnce().busy()).isPositive();
+                assertThat(count("cp_workspace_stage_gc")).isZero();
+            }finally{conn.rollback();}
+        }
+        // Published stage, even after aging, must be retained as evidence.
+        String publishedTask=task(CALLER,"gc-published");var p=acquire(a,W1,"published");var pg=grant(p,OUTPUT);
+        try(var layer=new WorkspaceFileLayer(p)){
+            var ps=layer.stage(pg,bytes("published retained"));read(post(workspace(a,p)+"/stage",W1,ps),Stage.class);
+            assertThat(read(post(workspace(a,p)+"/promote",W1,promotion(pg,ps)),Promotion.class).artifact().revision()).isEqualTo(2);
+        }
+        complete(a,W1,p,new InProcessToolRuntime().execute(p));ageStage(pg,true);
+        // An expired/superseded private stage whose logical Task remains RUNNING is also retained.
+        task(CALLER,"gc-recovery");var old=acquire(a,W1,"recovery-old");var og=grant(old,"outputs/recovery.txt");
+        try(var layer=new WorkspaceFileLayer(old)){read(post(workspace(a,old)+"/stage",W1,layer.stage(og,bytes("recovery stage"))),Stage.class);}
+        expireLease(old);var replacement=reclaim(b,W2,"recovery-new",old);ageStage(og,true);
+        assertThat(replacement.binding().sessionId()).isEqualTo(old.binding().sessionId());
+        SweepResult x,y;
+        try(var pool=Executors.newFixedThreadPool(2)){
+            var gate=new CountDownLatch(1);
+            var f1=pool.submit(()->{gate.await();return sweeps.sweepOnce();});
+            var f2=pool.submit(()->{gate.await();return sweeps.sweepOnce();});
+            gate.countDown();x=f1.get(15,TimeUnit.SECONDS);y=f2.get(15,TimeUnit.SECONDS);
+        }
+        assertThat(x.reclaimedStages()+y.reclaimedStages()).isEqualTo(1);
+        assertThat(count("cp_workspace_stage_gc")).isEqualTo(1);
+        assertThat(db.queryForObject("SELECT content_digest FROM cp_workspace_stage_gc WHERE grant_id=?",String.class,g.grantId())).isEqualTo(stage.contentDigest());
+        assertThat(db.queryForObject("SELECT byte_length FROM cp_workspace_stage_gc WHERE grant_id=?",Integer.class,g.grantId())).isEqualTo(bytes("unpublished candidate").length);
+        assertThat(db.queryForObject("SELECT count(*) FROM cp_workspace_stage WHERE grant_id=?",Long.class,g.grantId())).isZero();
+        assertThat(count("cp_workspace_stage")).isEqualTo(2);assertThat(count("cp_workspace_write_grant")).isEqualTo(3);
+        assertThat(count("cp_workspace_artifact")).isEqualTo(2);assertThat(count("cp_runtime_session")).isEqualTo(3);
+        assertThat(count("cp_workspace")).isEqualTo(1);assertThat(count("cp_artifact")).isEqualTo(1);assertThat(count("cp_inbox")).isEqualTo(1);
+        assertThat(post(workspace(a,l)+"/stage",W1,stage).status()).isEqualTo(409);
+        assertThat(sweeps.sweepOnce().reclaimedStages()).isZero();
+        assertThat(contents(read(call("GET",ownerFile(p,OUTPUT),CALLER,null),Snapshot.class))).isEqualTo("published retained");
+        assertThat(db.queryForObject("SELECT status FROM cp_task WHERE control_task_id=?",String.class,publishedTask)).isEqualTo("COMPLETED");
+        System.out.println("M16 GC: old terminal unreferenced payload reclaimed once; live/recovery and published stages protected; grace period and busy lock respected.");
     }
 }

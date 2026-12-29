@@ -51,6 +51,7 @@ public class WorkspaceStore {
     }
     private record Bytes(String digest,byte[] value){}
     Stage stage(Grant grant,byte[] content,String digest){
+        rejectCollected(grant);
         var prior=db.query("SELECT content_digest,content FROM cp_workspace_stage WHERE grant_id=?",
             (r,n)->new Bytes(r.getString(1),r.getBytes(2)),grant.grantId()).stream().findFirst().orElse(null);
         if(prior!=null){
@@ -72,6 +73,10 @@ public class WorkspaceStore {
             return new Snapshot(revision,a,WorkspaceContract.encode(bytes));
         },workspace,path,revision).stream().findFirst().orElseThrow(Failure::missing);
     }
+    private void rejectCollected(Grant grant){
+        if(Boolean.TRUE.equals(db.queryForObject("SELECT EXISTS(SELECT 1 FROM cp_workspace_stage_gc WHERE grant_id=?)",Boolean.class,grant.grantId())))
+            throw Failure.conflict("Stage payload was collected and cannot be recreated");
+    }
     Promotion promote(Grant grant,long expected,String digest,Runnable requireLive){
         // Always lock the head after attempt/task. This makes CAS and immutable artifact insertion atomic.
         long head=db.queryForObject("SELECT revision FROM cp_workspace WHERE workspace_id=? FOR UPDATE",Long.class,grant.workspaceId());
@@ -84,6 +89,7 @@ public class WorkspaceStore {
             return new Promotion(expected,a,true); // exact replay never advances head
         }
         if(head!=expected||head==Long.MAX_VALUE)throw Failure.conflict("Workspace head changed; obtain a new binding/grant");
+        rejectCollected(grant);
         var bytes=db.query("SELECT content_digest,content FROM cp_workspace_stage WHERE grant_id=?",
             (r,n)->new Bytes(r.getString(1),r.getBytes(2)),grant.grantId()).stream().findFirst().orElseThrow(Failure::missing);
         if(!bytes.digest().equals(digest)||!CheckpointContract.digest(bytes.value()).equals(digest))
