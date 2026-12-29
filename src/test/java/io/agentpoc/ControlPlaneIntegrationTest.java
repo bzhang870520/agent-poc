@@ -60,6 +60,7 @@ class ControlPlaneIntegrationTest {
         r.add("poc.caller-token",()->CALLER);
         r.add("poc.other-token",()->OTHER);
         r.add("poc.worker-token",()->WORKER);
+        r.add("poc.worker-gateway.required",()->false);
         r.add("poc.denied-token",()->DENIED);
         r.add("poc.openai.enabled",()->false);
     }

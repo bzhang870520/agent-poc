@@ -1,0 +1,258 @@
+package io.agentpoc.worker;
+
+import io.agentpoc.domain.Contracts.*;
+import io.agentpoc.domain.Failure;
+import io.agentpoc.registry.FixtureRegistry;
+import io.agentpoc.policy.FixturePolicy;
+import io.agentpoc.task.TaskService;
+import org.springframework.jdbc.core.JdbcTemplate;
+import org.springframework.jdbc.core.RowMapper;
+import org.springframework.stereotype.Service;
+import org.springframework.transaction.support.TransactionTemplate;
+import java.time.Instant;
+import java.time.OffsetDateTime;
+import java.util.*;
+
+/** Registered pull Worker Gateway; model-free read-only validation slice. No generic reclaim of governed or A2A effects. */
+@Service
+public class WorkerGateway {
+    public static final String WORKER_TYPE="TOOL_EXECUTOR";
+    public static final String DIRECT="IN_PROCESS_TOOL", PROCESS="JAVA_SUBPROCESS", VERSION="1.0.0", PROFILE="read-only-validation@1";
+    public record Register(String instanceKey,String runtimeKind,String runtimeVersion) {}
+    public record Heartbeat(long sequence) {}
+    public record Claim(String claimKey) {}
+    public record Reclaim(String claimKey,String previousAttemptId,long expectedLeaseEpoch) {}
+    public record LeaseHeartbeat(long leaseEpoch,long sequence) {}
+    public record Release(long leaseEpoch) {}
+    public record Registration(String registrationId,String workerId,long generation,String instanceKey,String runtimeKind,
+                               String runtimeVersion,long heartbeatSequence,Instant expiresAt,String runtimeProfile,String workerType,boolean live) {}
+    public record Binding(String bindingId,String registrationId,String sessionId,String workspaceId,String workspaceAccess,
+                          String runtimeProfile,String runtimeKind,String runtimeVersion,String workerType,String recoveryMode,String previousAttemptId) {}
+    public record ManagedLease(Lease lease,Binding binding,boolean replayed) {}
+    public record LeaseStatus(String attemptId,long leaseEpoch,long heartbeatSequence,Instant expiresAt,String state) {}
+    private record Reg(String id,String tenant,String worker,long generation,String instance,String kind,String version,
+                       long sequence,Instant expiry,boolean live) {}
+    private record Work(String attempt,String task,String worker,long epoch,Instant expires,String status,boolean live,
+                        String tenant,String caller,String capability,String version,String seed,String taskStatus,long revision,
+                        String registration,String session,long heartbeatSeq,String bindingRef) {}
+    private final JdbcTemplate db;
+    private final TransactionTemplate tx;
+    private final TaskService tasks;
+    private final FixturePolicy policy;
+    public WorkerGateway(JdbcTemplate db,TransactionTemplate tx,TaskService tasks,FixturePolicy policy){
+        this.db=db;this.tx=tx;this.tasks=tasks;this.policy=policy;
+    }
+    private static String id(){return UUID.randomUUID().toString();}
+    private static boolean key(String x){return x!=null&&x.matches("[A-Za-z0-9._:-]{1,128}");}
+    private static Instant instant(java.sql.ResultSet r,String field)throws java.sql.SQLException{return r.getObject(field,OffsetDateTime.class).toInstant();}
+    private static final RowMapper<Reg> REG=(r,n)->new Reg(r.getString("registration_id"),r.getString("tenant_id"),r.getString("worker_id"),
+        r.getLong("generation"),r.getString("instance_key"),r.getString("runtime_kind"),r.getString("runtime_version"),
+        r.getLong("heartbeat_seq"),instant(r,"expires_at"),r.getBoolean("live"));
+    private static String approvedKind(Principal worker){
+        return switch(worker.principalId()){case "worker-01"->DIRECT;case "worker-02"->PROCESS;default->throw Failure.forbidden();};
+    }
+    private void checkWorker(Principal worker){policy.checkExecution(worker,FixtureRegistry.BINDING);approvedKind(worker);}
+    private String lockSlot(Principal worker,boolean create){
+        checkWorker(worker);
+        if(create)db.update("INSERT INTO cp_worker_slot(tenant_id,worker_id) VALUES (?,?) ON CONFLICT DO NOTHING",worker.tenantId(),worker.principalId());
+        var rows=db.query("SELECT COALESCE(current_registration_id,'') FROM cp_worker_slot WHERE tenant_id=? AND worker_id=? FOR UPDATE",
+            (r,n)->r.getString(1),worker.tenantId(),worker.principalId());
+        if(rows.isEmpty())throw Failure.missing();
+        return rows.getFirst();
+    }
+    private Reg getReg(String id,boolean share){
+        return db.query("SELECT *,expires_at>clock_timestamp() AS live FROM cp_worker_registration WHERE registration_id=?"+(share?" FOR SHARE":""),
+            REG,id).stream().findFirst().orElseThrow(Failure::missing);
+    }
+    private Reg current(Principal worker,String id){
+        String current=lockSlot(worker,false);
+        Reg r=getReg(id,false);
+        if(!worker.tenantId().equals(r.tenant())||!worker.principalId().equals(r.worker()))throw Failure.missing();
+        if(!current.equals(id)||!r.live())throw Failure.conflict("Worker registration expired or superseded");
+        return r;
+    }
+    private static Registration view(Reg r){return new Registration(r.id(),r.worker(),r.generation(),r.instance(),r.kind(),r.version(),
+        r.sequence(),r.expiry(),PROFILE,WORKER_TYPE,r.live());}
+    public Registration register(Principal worker,Register b){
+        if(b==null||!key(b.instanceKey())||b.runtimeKind()==null||!VERSION.equals(b.runtimeVersion()))throw Failure.bad("Invalid fixture runtime registration");
+        checkWorker(worker);
+        if(!approvedKind(worker).equals(b.runtimeKind()))throw Failure.forbidden();
+        return tx.execute(s->{
+            String head=lockSlot(worker,true);Reg prior=head.isEmpty()?null:getReg(head,false);
+            var same=db.query("SELECT *,expires_at>clock_timestamp() AS live FROM cp_worker_registration WHERE tenant_id=? AND worker_id=? AND instance_key=?",
+                REG,worker.tenantId(),worker.principalId(),b.instanceKey());
+            if(!same.isEmpty()){
+                Reg r=same.getFirst();
+                if(!head.equals(r.id())||!r.live()||!r.kind().equals(b.runtimeKind())||!r.version().equals(b.runtimeVersion()))
+                    throw Failure.conflict("Worker instance expired, changed or superseded; use a fresh instance key");
+                return view(r); // registration replay does not renew liveness
+            }
+            if(prior!=null&&prior.live())throw Failure.conflict("Previous Worker registration still live");
+            String registration=id();long generation=prior==null?1:prior.generation()+1;
+            db.update("""
+                INSERT INTO cp_worker_registration(registration_id,tenant_id,worker_id,generation,instance_key,runtime_kind,runtime_version,expires_at)
+                VALUES (?,?,?,?,?,?,?,clock_timestamp()+interval '60 seconds')
+                """,registration,worker.tenantId(),worker.principalId(),generation,b.instanceKey(),b.runtimeKind(),b.runtimeVersion());
+            db.update("UPDATE cp_worker_slot SET current_registration_id=? WHERE tenant_id=? AND worker_id=?",
+                registration,worker.tenantId(),worker.principalId());
+            return view(getReg(registration,false));
+        });
+    }
+    public Registration heartbeat(Principal worker,String registration,Heartbeat beat){
+        if(beat==null||beat.sequence()<1)throw Failure.bad("Positive heartbeat sequence required");
+        return tx.execute(s->{
+            Reg r=current(worker,registration);
+            if(beat.sequence()==r.sequence())return view(r);
+            if(beat.sequence()!=r.sequence()+1)throw Failure.conflict("Worker heartbeat sequence gap");
+            int changed=db.update("""
+                UPDATE cp_worker_registration SET heartbeat_seq=?,expires_at=clock_timestamp()+interval '60 seconds'
+                WHERE registration_id=? AND expires_at>clock_timestamp()
+                """,beat.sequence(),registration);
+            if(changed!=1)throw Failure.conflict("Worker registration expired");
+            return view(getReg(registration,false));
+        });
+    }
+    private void capacity(Reg r){
+        // Expired logical leases cannot authorize execution and do not occupy capacity.
+        if(Boolean.TRUE.equals(db.queryForObject("""
+            SELECT EXISTS(SELECT 1 FROM cp_worker_execution_binding b JOIN cp_attempt a USING(attempt_id)
+                WHERE b.registration_id=? AND a.status='RUNNING' AND a.expires_at>clock_timestamp())
+            """,Boolean.class,r.id())))throw Failure.conflict("Worker logical capacity exhausted (one live lease)");
+    }
+    private static final String WORK_SELECT="""
+        SELECT a.attempt_id,a.control_task_id,a.worker_id,a.lease_epoch,a.expires_at,a.status,
+               a.expires_at>clock_timestamp() AS live,t.tenant_id,t.caller_principal_id,t.capability_id,t.capability_version,
+               t.input_artifact_ref,t.status AS task_status,t.revision,t.binding_ref,b.registration_id,b.session_id,b.heartbeat_seq
+        FROM cp_attempt a JOIN cp_task t USING(control_task_id) JOIN cp_worker_execution_binding b USING(attempt_id)
+        """;
+    private static final RowMapper<Work> WORK=(r,n)->new Work(r.getString("attempt_id"),r.getString("control_task_id"),r.getString("worker_id"),
+        r.getLong("lease_epoch"),instant(r,"expires_at"),r.getString("status"),r.getBoolean("live"),r.getString("tenant_id"),
+        r.getString("caller_principal_id"),r.getString("capability_id"),r.getString("capability_version"),r.getString("input_artifact_ref"),
+        r.getString("task_status"),r.getLong("revision"),r.getString("registration_id"),r.getString("session_id"),
+        r.getLong("heartbeat_seq"),r.getString("binding_ref"));
+    private Work work(String attempt,boolean lock){
+        if(lock){
+            // Same lock order as TaskService.complete: attempt, then Task.
+            if(db.query("SELECT attempt_id FROM cp_attempt WHERE attempt_id=? FOR UPDATE",(r,n)->r.getString(1),attempt).isEmpty())
+                throw Failure.missing();
+            db.query("SELECT t.control_task_id FROM cp_task t JOIN cp_attempt a USING(control_task_id) WHERE a.attempt_id=? FOR UPDATE OF t",
+                (r,n)->r.getString(1),attempt);
+        }
+        return db.query(WORK_SELECT+" WHERE a.attempt_id=?",WORK,attempt).stream().findFirst().orElseThrow(Failure::missing);
+    }
+    private Binding binding(String attempt){return db.query("""
+        SELECT b.*,s.workspace_id,w.access_mode FROM cp_worker_execution_binding b JOIN cp_runtime_session s USING(session_id)
+        JOIN cp_workspace w USING(workspace_id) WHERE b.attempt_id=?
+        """,(r,n)->new Binding(r.getString("binding_id"),r.getString("registration_id"),r.getString("session_id"),
+        r.getString("workspace_id"),r.getString("access_mode"),r.getString("runtime_profile"),r.getString("runtime_kind"),
+        r.getString("runtime_version"),WORKER_TYPE,r.getString("recovery_mode"),r.getString("previous_attempt_id")),attempt).getFirst();}
+    private ManagedLease envelope(String attempt,boolean replayed){
+        Work w=work(attempt,false);
+        return new ManagedLease(new Lease(w.attempt(),w.task(),w.worker(),w.epoch(),w.expires(),w.capability(),w.version(),w.seed(),null),binding(attempt),replayed);
+    }
+    private String claimReplay(Reg r,String claim){
+        return db.query("SELECT attempt_id FROM cp_worker_execution_binding WHERE registration_id=? AND claim_key=?",
+            (rs,n)->rs.getString(1),r.id(),claim).stream().findFirst().orElse(null);
+    }
+    private void bind(Reg r,String attempt,String session,String claim,String previous){
+        db.update("""
+            INSERT INTO cp_worker_execution_binding(binding_id,attempt_id,registration_id,session_id,claim_key,previous_attempt_id,
+                runtime_profile,runtime_kind,runtime_version,recovery_mode) VALUES (?,?,?,?,?,?,?,?,?,?)
+            """,id(),attempt,r.id(),session,claim,previous,PROFILE,r.kind(),r.version(),previous==null?"FRESH":"REBUILD_FROM_IMMUTABLE_INPUT");
+    }
+    public Optional<ManagedLease> acquire(Principal worker,String registration,Claim claim){
+        if(claim==null||!key(claim.claimKey()))throw Failure.bad("Valid claimKey required");
+        return tx.execute(s->{
+            Reg r=current(worker,registration);
+            String replay=claimReplay(r,claim.claimKey());
+            if(replay!=null){
+                if(binding(replay).previousAttemptId()!=null)throw Failure.conflict("claimKey was used for reclaim");
+                return Optional.of(envelope(replay,true));
+            }
+            capacity(r);
+            Optional<Lease> leased=tasks.acquireManagedM1(worker);
+            if(leased.isEmpty())return Optional.empty();
+            Lease l=leased.get();
+            var task=db.queryForMap("SELECT caller_principal_id,input_artifact_ref FROM cp_task WHERE control_task_id=?",l.controlTaskId());
+            db.update("""
+                INSERT INTO cp_workspace(workspace_id,tenant_id,owner_principal_id,seed_artifact_ref,access_mode)
+                VALUES (?,?,?,?,'READ_ONLY') ON CONFLICT(tenant_id,owner_principal_id,seed_artifact_ref) DO NOTHING
+                """,id(),r.tenant(),task.get("caller_principal_id"),task.get("input_artifact_ref"));
+            String workspace=db.queryForObject("SELECT workspace_id FROM cp_workspace WHERE tenant_id=? AND owner_principal_id=? AND seed_artifact_ref=?",
+                String.class,r.tenant(),task.get("caller_principal_id"),task.get("input_artifact_ref"));
+            String session=id();
+            db.update("INSERT INTO cp_runtime_session(session_id,control_task_id,workspace_id,context_format) VALUES (?,?,?,'fixture-input-v1')",
+                session,l.controlTaskId(),workspace);
+            bind(r,l.attemptId(),session,claim.claimKey(),null);
+            if(!getReg(r.id(),false).live())throw Failure.conflict("Registration expired during acquisition");
+            return Optional.of(envelope(l.attemptId(),false));
+        });
+    }
+    private static void owner(Principal worker,Reg r,Work w,long epoch){
+        if(!worker.tenantId().equals(w.tenant())||!worker.principalId().equals(w.worker())||!r.id().equals(w.registration()))
+            throw Failure.missing();
+        if(w.epoch()!=epoch)throw Failure.conflict("Lease epoch changed");
+    }
+    private static LeaseStatus status(Work w){return new LeaseStatus(w.attempt(),w.epoch(),w.heartbeatSeq(),w.expires(),
+        "RUNNING".equals(w.status())&&!w.live()?"EXPIRED":w.status());}
+    public LeaseStatus heartbeatLease(Principal worker,String registration,String attempt,LeaseHeartbeat beat){
+        if(beat==null||beat.sequence()<1||beat.leaseEpoch()<1)throw Failure.bad("Invalid lease heartbeat");
+        return tx.execute(s->{
+            Reg r=current(worker,registration);Work w=work(attempt,true);owner(worker,r,w,beat.leaseEpoch());
+            if(!w.live()||!"RUNNING".equals(w.status())||!"RUNNING".equals(w.taskStatus()))throw Failure.conflict("Lease expired or closed");
+            if(beat.sequence()==w.heartbeatSeq())return status(w);
+            if(beat.sequence()!=w.heartbeatSeq()+1)throw Failure.conflict("Execution heartbeat sequence gap");
+            if(!getReg(r.id(),false).live())throw Failure.conflict("Worker registration expired");
+            int changed=db.update("UPDATE cp_attempt SET expires_at=clock_timestamp()+interval '60 seconds' WHERE attempt_id=? AND expires_at>clock_timestamp()",attempt);
+            if(changed!=1)throw Failure.conflict("Lease expired during heartbeat");
+            db.update("UPDATE cp_worker_execution_binding SET heartbeat_seq=? WHERE attempt_id=?",beat.sequence(),attempt);
+            return status(work(attempt,false));
+        });
+    }
+    public LeaseStatus release(Principal worker,String registration,String attempt,Release r){
+        if(r==null||r.leaseEpoch()<1)throw Failure.bad("Lease epoch required");
+        return tx.execute(s->{
+            Reg workerReg=current(worker,registration);Work w=work(attempt,true);owner(worker,workerReg,w,r.leaseEpoch());
+            // Release does not destroy Session/Workspace and never proves arbitrary external effects stopped.
+            if(w.live()&&"RUNNING".equals(w.status()))db.update("UPDATE cp_attempt SET expires_at=clock_timestamp() WHERE attempt_id=?",attempt);
+            return status(work(attempt,false));
+        });
+    }
+    public ManagedLease reclaim(Principal worker,String registration,Reclaim claim){
+        if(claim==null||!key(claim.claimKey())||!key(claim.previousAttemptId())||claim.expectedLeaseEpoch()<1||claim.expectedLeaseEpoch()==Long.MAX_VALUE)
+            throw Failure.bad("Valid reclaim request required");
+        return tx.execute(s->{
+            Reg r=current(worker,registration);
+            String replay=claimReplay(r,claim.claimKey());
+            if(replay!=null){
+                if(!claim.previousAttemptId().equals(binding(replay).previousAttemptId())||
+                    envelope(replay,true).lease().leaseEpoch()!=claim.expectedLeaseEpoch()+1)
+                    throw Failure.conflict("claimKey bound to another recovery");
+                return envelope(replay,true);
+            }
+            Work old=work(claim.previousAttemptId(),true);
+            // Only explicitly registered read-only M1 attempts can enter this operation.
+            if(!r.tenant().equals(old.tenant()))throw Failure.missing();
+            if(!FixtureRegistry.BINDING.equals(old.bindingRef())||!FixtureRegistry.CAPABILITY.equals(old.capability())||
+                !FixtureRegistry.VERSION.equals(old.version()))throw Failure.forbidden();
+            Reg oldReg=getReg(old.registration(),true);
+            if(old.epoch()!=claim.expectedLeaseEpoch()||!"RUNNING".equals(old.status())||!"RUNNING".equals(old.taskStatus())||
+                (old.live()&&oldReg.live()))throw Failure.conflict("Previous attempt not expired or no longer current");
+            capacity(r);
+            if(!getReg(r.id(),false).live())throw Failure.conflict("Replacement registration expired");
+            String attempt=id();long epoch=old.epoch()+1,revision=old.revision()+1;
+            db.update("UPDATE cp_attempt SET status='EXPIRED' WHERE attempt_id=?",old.attempt());
+            db.update("INSERT INTO cp_attempt(attempt_id,control_task_id,worker_id,lease_epoch,expires_at,status) VALUES (?,?,?,?,clock_timestamp()+interval '60 seconds','RUNNING')",
+                attempt,old.task(),r.worker(),epoch);
+            db.update("UPDATE cp_task SET revision=? WHERE control_task_id=?",revision,old.task());
+            db.update("INSERT INTO cp_task_event(control_task_id,task_revision,event_type) VALUES (?,?,'WorkerRebound')",old.task(),revision);
+            bind(r,attempt,old.session(),claim.claimKey(),old.attempt());
+            return envelope(attempt,false);
+        });
+    }
+    public CompletionReceipt complete(Principal worker,String registration,String attempt,Completion event){
+        checkWorker(worker);
+        // TaskService checks matching historical binding before replay, and current registration/lease before new events.
+        return tasks.completeManaged(worker,attempt,event,registration);
+    }
+}
