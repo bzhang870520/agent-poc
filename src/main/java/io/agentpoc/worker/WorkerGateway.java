@@ -3,6 +3,7 @@ package io.agentpoc.worker;
 import io.agentpoc.domain.Contracts.*;
 import io.agentpoc.worker.CheckpointContract.*;
 import io.agentpoc.worker.WorkspaceContract.*;
+import io.agentpoc.worker.WorkspaceDelegationContract.*;
 import io.agentpoc.domain.Failure;
 import io.agentpoc.registry.FixtureRegistry;
 import io.agentpoc.graph.GraphService;
@@ -32,7 +33,7 @@ public class WorkerGateway {
                                String runtimeVersion,long heartbeatSequence,Instant expiresAt,String runtimeProfile,String workerType,boolean live,List<String> supportedProfiles) {}
     public record Binding(String bindingId,String registrationId,String sessionId,String workspaceId,String workspaceAccess,
                           String runtimeProfile,String runtimeKind,String runtimeVersion,String workerType,String recoveryMode,String previousAttemptId,
-                          long workspaceRevision,Descriptor resumeCheckpoint) {}
+                          long workspaceRevision,Descriptor resumeCheckpoint,String workspaceDelegationId) {}
     public record ManagedLease(Lease lease,Binding binding,boolean replayed) {}
     public record LeaseStatus(String attemptId,long leaseEpoch,long heartbeatSequence,Instant expiresAt,String state) {}
     private record Reg(String id,String tenant,String worker,long generation,String instance,String kind,String version,
@@ -46,8 +47,9 @@ public class WorkerGateway {
     private final GraphService graphs;
     private final FixturePolicy policy;
     private final WorkspaceStore workspaces;
-    public WorkerGateway(JdbcTemplate db,TransactionTemplate tx,TaskService tasks,FixturePolicy policy,GraphService graphs,WorkspaceStore workspaces){
-        this.db=db;this.tx=tx;this.tasks=tasks;this.policy=policy;this.graphs=graphs;this.workspaces=workspaces;
+    private final WorkspaceDelegationStore workspaceDelegations;
+    public WorkerGateway(JdbcTemplate db,TransactionTemplate tx,TaskService tasks,FixturePolicy policy,GraphService graphs,WorkspaceStore workspaces,WorkspaceDelegationStore workspaceDelegations){
+        this.db=db;this.tx=tx;this.tasks=tasks;this.policy=policy;this.graphs=graphs;this.workspaces=workspaces;this.workspaceDelegations=workspaceDelegations;
     }
     private static String id(){return UUID.randomUUID().toString();}
     private static boolean key(String x){return x!=null&&x.matches("[A-Za-z0-9._:-]{1,128}");}
@@ -154,12 +156,14 @@ public class WorkerGateway {
         return db.query(WORK_SELECT+" WHERE a.attempt_id=?",WORK,attempt).stream().findFirst().orElseThrow(Failure::missing);
     }
     private Binding binding(String attempt){return db.query("""
-        SELECT b.*,s.workspace_id,w.access_mode FROM cp_worker_execution_binding b JOIN cp_runtime_session s USING(session_id)
-        JOIN cp_workspace w USING(workspace_id) WHERE b.attempt_id=?
+        SELECT b.*,s.workspace_id,w.access_mode,td.delegation_id AS workspace_delegation_id
+        FROM cp_worker_execution_binding b JOIN cp_runtime_session s USING(session_id)
+        JOIN cp_workspace w USING(workspace_id) LEFT JOIN cp_workspace_task_delegation td ON td.control_task_id=s.control_task_id
+        WHERE b.attempt_id=?
         """,(r,n)->new Binding(r.getString("binding_id"),r.getString("registration_id"),r.getString("session_id"),
         r.getString("workspace_id"),r.getString("access_mode"),r.getString("runtime_profile"),r.getString("runtime_kind"),
         r.getString("runtime_version"),workerType(r.getString("runtime_kind")),r.getString("recovery_mode"),r.getString("previous_attempt_id"),r.getLong("workspace_revision"),
-        descriptor(r.getString("resume_checkpoint_id"))),attempt).getFirst();}
+        descriptor(r.getString("resume_checkpoint_id")),r.getString("workspace_delegation_id")),attempt).getFirst();}
     private ManagedLease envelope(String attempt,boolean replayed){
         Work w=work(attempt,false);
         return new ManagedLease(new Lease(w.attempt(),w.task(),w.worker(),w.epoch(),w.expires(),w.capability(),w.version(),w.seed(),graphs.work(w.task())),binding(attempt),replayed);
@@ -183,6 +187,7 @@ public class WorkerGateway {
             String replay=claimReplay(r,claim.claimKey());
             if(replay!=null){
                 if(binding(replay).previousAttemptId()!=null||!profile.equals(binding(replay).runtimeProfile()))throw Failure.conflict("claimKey was used for another operation or profile");
+                workspaceDelegations.requireForTask(work(replay,false).task());
                 return Optional.of(envelope(replay,true));
             }
             capacity(r);
@@ -190,17 +195,25 @@ public class WorkerGateway {
             if(leased.isEmpty())return Optional.empty();
             Lease l=leased.get();
             var task=db.queryForMap("SELECT caller_principal_id,input_artifact_ref FROM cp_task WHERE control_task_id=?",l.controlTaskId());
-            db.update("""
-                INSERT INTO cp_workspace(workspace_id,tenant_id,owner_principal_id,seed_artifact_ref,access_mode)
-                VALUES (?,?,?,?,'READ_ONLY') ON CONFLICT(tenant_id,owner_principal_id,seed_artifact_ref) DO NOTHING
-                """,id(),r.tenant(),task.get("caller_principal_id"),task.get("input_artifact_ref"));
-            String workspace=db.queryForObject("SELECT workspace_id FROM cp_workspace WHERE tenant_id=? AND owner_principal_id=? AND seed_artifact_ref=?",
-                String.class,r.tenant(),task.get("caller_principal_id"),task.get("input_artifact_ref"));
-            workspaces.initialize(workspace);
+            Delegation delegated=workspaceDelegations.requireForTask(l.controlTaskId());
+            String workspace;long selectedRevision;
+            if(delegated!=null){
+                if(!PROFILE.equals(profile)||!Objects.equals(task.get("input_artifact_ref"),workspaceDelegations.seed(delegated)))
+                    throw Failure.forbidden();
+                workspace=delegated.workspaceId();selectedRevision=delegated.snapshotRevision();
+            }else{
+                db.update("""
+                    INSERT INTO cp_workspace(workspace_id,tenant_id,owner_principal_id,seed_artifact_ref,access_mode)
+                    VALUES (?,?,?,?,'READ_ONLY') ON CONFLICT(tenant_id,owner_principal_id,seed_artifact_ref) DO NOTHING
+                    """,id(),r.tenant(),task.get("caller_principal_id"),task.get("input_artifact_ref"));
+                workspace=db.queryForObject("SELECT workspace_id FROM cp_workspace WHERE tenant_id=? AND owner_principal_id=? AND seed_artifact_ref=?",
+                    String.class,r.tenant(),task.get("caller_principal_id"),task.get("input_artifact_ref"));
+                workspaces.initialize(workspace);selectedRevision=workspaceRevision(workspace);
+            }
             String session=id();
             db.update("INSERT INTO cp_runtime_session(session_id,control_task_id,workspace_id,context_format) VALUES (?,?,?,'fixture-input-v1')",
                 session,l.controlTaskId(),workspace);
-            bind(r,l.attemptId(),session,claim.claimKey(),null,profile,"FRESH",workspaceRevision(workspace),null);
+            bind(r,l.attemptId(),session,claim.claimKey(),null,profile,"FRESH",selectedRevision,null);
             if(!getReg(r.id(),false).live())throw Failure.conflict("Registration expired during acquisition");
             return Optional.of(envelope(l.attemptId(),false));
         });
@@ -217,6 +230,7 @@ public class WorkerGateway {
         return tx.execute(s->{
             Reg r=current(worker,registration);Work w=work(attempt,true);owner(worker,r,w,beat.leaseEpoch());
             if(!w.live()||!"RUNNING".equals(w.status())||!"RUNNING".equals(w.taskStatus()))throw Failure.conflict("Lease expired or closed");
+            workspaceDelegations.requireForTask(w.task());
             if(beat.sequence()==w.heartbeatSeq())return status(w);
             if(beat.sequence()!=w.heartbeatSeq()+1)throw Failure.conflict("Execution heartbeat sequence gap");
             if(!getReg(r.id(),false).live())throw Failure.conflict("Worker registration expired");
@@ -245,6 +259,7 @@ public class WorkerGateway {
                 if(!claim.previousAttemptId().equals(binding(replay).previousAttemptId())||
                     envelope(replay,true).lease().leaseEpoch()!=claim.expectedLeaseEpoch()+1)
                     throw Failure.conflict("claimKey bound to another recovery");
+                workspaceDelegations.requireForTask(work(replay,false).task());
                 return envelope(replay,true);
             }
             Work old=work(claim.previousAttemptId(),true);
@@ -270,7 +285,8 @@ public class WorkerGateway {
             if(old.epoch()!=claim.expectedLeaseEpoch()||!"RUNNING".equals(old.status())||!"RUNNING".equals(old.taskStatus())||
                 (old.live()&&oldReg.live()))throw Failure.conflict("Previous attempt not expired or no longer current");
             capacity(r);
-            long workspaceRevision=workspaceRevision(oldBinding.workspaceId());
+            Delegation delegated=boundDelegation(old,oldBinding);
+            long workspaceRevision=delegated==null?workspaceRevision(oldBinding.workspaceId()):delegated.snapshotRevision();
             Descriptor prior=checkpointForAttempt(old.attempt());
             String checkpoint=null;
             if(LOCAL_GRAPH.equals(profile)&&prior!=null&&old.attempt().equals(prior.sourceAttemptId())&&old.epoch()==prior.leaseEpoch()
@@ -359,6 +375,55 @@ public class WorkerGateway {
             return new Payload(c,Base64.getEncoder().encodeToString(content));
         });
     }
+    private Delegation boundDelegation(Work w,Binding b){
+        Delegation d=workspaceDelegations.requireForTask(w.task());
+        if(d==null){
+            if(b.workspaceDelegationId()!=null)throw Failure.forbidden();
+        }else if(!d.delegationId().equals(b.workspaceDelegationId())||!d.workspaceId().equals(b.workspaceId())||
+            d.snapshotRevision()!=b.workspaceRevision()||!PROFILE.equals(b.runtimeProfile())||!w.seed().equals(workspaceDelegations.seed(d)))
+            throw Failure.forbidden();
+        return d;
+    }
+    public Delegation issueWorkspaceDelegation(Principal caller,String workspace,Issue request){
+        policy.checkAdmission(caller);
+        if(request==null||!key(request.grantKey())||request.delegatePrincipalId()==null||
+            !Set.of("agent-01","agent-02").contains(request.delegatePrincipalId())||caller.principalId().equals(request.delegatePrincipalId())||
+            request.snapshotRevision()<1||!WorkspaceContract.readPath(request.readPath())||
+            request.writePath()!=null&&!WorkspaceContract.outputPath(request.writePath())||request.ttlSeconds()<1||request.ttlSeconds()>600)
+            throw Failure.bad("Valid one-hop delegate, revision, exact paths and bounded TTL required");
+        return tx.execute(s->workspaceDelegations.issue(caller,workspace,request,workspaces));
+    }
+    public Delegation revokeWorkspaceDelegation(Principal caller,String workspace,String delegation){
+        policy.checkAdmission(caller);
+        return tx.execute(s->workspaceDelegations.revoke(caller,workspace,delegation));
+    }
+    public Snapshot delegatedWorkspaceSnapshot(Principal caller,String workspace,String delegation,String path){
+        policy.checkAdmission(caller);
+        if(!WorkspaceContract.readPath(path))throw Failure.bad("Invalid snapshot path");
+        return tx.execute(s->{
+            Delegation d=workspaceDelegations.delegate(caller,workspace,delegation);
+            WorkspaceDelegationStore.read(d,path);
+            return workspaces.snapshot(workspace,d.snapshotRevision(),path);
+        });
+    }
+    public DelegatedTask admitDelegatedTask(Principal caller,String workspace,DelegatedTaskRequest request){
+        policy.checkAdmission(caller);
+        if(request==null||!key(request.delegationId())||request.task()==null)throw Failure.bad("Delegation and Task required");
+        return tx.execute(s->{
+            Delegation d=workspaceDelegations.delegate(caller,workspace,request.delegationId());
+            CreateTask body=request.task();
+            if(!FixtureRegistry.CAPABILITY.equals(body.requestedCapabilityId())||!FixtureRegistry.VERSION.equals(body.capabilityVersion())||
+                !workspaceDelegations.seed(d).equals(body.inputArtifactRef()))throw Failure.forbidden();
+            Admission admitted=tasks.admit(caller,body);
+            String taskId=admitted.task().controlTaskId();
+            if(admitted.replayed()){
+                Delegation prior=workspaceDelegations.requireForTask(taskId);
+                if(prior==null||!prior.delegationId().equals(d.delegationId()))throw Failure.conflict("Task already admitted with different workspace authority");
+            }else workspaceDelegations.bindTask(taskId,d.delegationId());
+            workspaceDelegations.requireForTask(taskId);
+            return new DelegatedTask(admitted,d.delegationId(),workspace,d.snapshotRevision());
+        });
+    }
     // M13 explicit workspace file staging/promotion, separate from native checkpoints and Task completion.
     private void localWorkspace(Work w,Binding b){
         if(!"READ_ONLY".equals(b.workspaceAccess())||!FixtureRegistry.VERSION.equals(w.version()))throw Failure.forbidden();
@@ -383,8 +448,11 @@ public class WorkerGateway {
             Reg r=getReg(w.registration(),false);
             if(w.epoch()!=request.leaseEpoch())throw Failure.conflict("Lease epoch changed");
             requireLiveExecutionLease(r,w);localWorkspace(w,b);
-            long head=workspaces.ownerHead(caller,workspace);
+            Delegation d=boundDelegation(w,b);
+            WorkspaceDelegationStore.write(d,request.path());
+            long head=d==null?workspaces.ownerHead(caller,workspace):workspaceRevision(workspace);
             if(head!=request.baseRevision()||b.workspaceRevision()!=head)throw Failure.conflict("Workspace base changed");
+            if(d!=null)boundDelegation(w,b);
             return workspaces.issue(workspace,b.sessionId(),w.task(),w.attempt(),w.epoch(),head,request.path());
         });
     }
@@ -402,6 +470,7 @@ public class WorkerGateway {
         return tx.execute(s->{
             Reg r=current(worker,registration);Work w=work(attempt,true);owner(worker,r,w,epoch);
             Binding b=binding(attempt);requireLiveExecutionLease(r,w);localWorkspace(w,b);
+            WorkspaceDelegationStore.read(boundDelegation(w,b),path);
             return workspaces.snapshot(b.workspaceId(),b.workspaceRevision(),path);
         });
     }
@@ -410,6 +479,7 @@ public class WorkerGateway {
         if(!g.attemptId().equals(w.attempt())||!g.controlTaskId().equals(w.task())||g.leaseEpoch()!=w.epoch()||
             !g.sessionId().equals(b.sessionId())||!g.workspaceId().equals(b.workspaceId())||g.baseRevision()!=b.workspaceRevision())
             throw Failure.missing();
+        WorkspaceDelegationStore.write(boundDelegation(w,b),g.path());
         return g;
     }
     public Stage stageWorkspace(Principal worker,String registration,String attempt,StageRequest request){
@@ -433,7 +503,7 @@ public class WorkerGateway {
             Binding b=binding(attempt);requireLiveExecutionLease(r,w);localWorkspace(w,b);
             Grant g=boundGrant(w,b,request.grantId());
             return workspaces.promote(g,request.expectedRevision(),request.contentDigest(),
-                ()->requireLiveExecutionLease(r,work(attempt,false)));
+                ()->{requireLiveExecutionLease(r,work(attempt,false));boundDelegation(w,b);});
         });
     }
     public CompletionReceipt complete(Principal worker,String registration,String attempt,Completion event){

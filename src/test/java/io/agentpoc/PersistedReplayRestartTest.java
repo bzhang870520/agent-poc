@@ -6,6 +6,7 @@ import io.agentpoc.worker.WorkerGateway;
 import io.agentpoc.worker.WorkerGateway.*;
 import io.agentpoc.worker.WorkspaceContract;
 import io.agentpoc.worker.WorkspaceContract.*;
+import io.agentpoc.worker.WorkspaceDelegationContract.*;
 import io.agentpoc.worker.WorkspaceFileLayer;
 import io.agentpoc.worker.JavaSubprocessRuntime;
 import io.agentpoc.a2a.A2ADispatchService.*;
@@ -480,6 +481,64 @@ class PersistedReplayRestartTest {
                 assertThat(db.queryForObject("SELECT revision FROM cp_workspace WHERE workspace_id=?",Long.class,workspace)).isEqualTo(2);
                 assertThat(db.queryForObject("SELECT count(*) FROM cp_artifact",Long.class)).isZero();
                 assertThat(db.queryForObject("SELECT count(*) FROM cp_inbox",Long.class)).isZero();
+            }
+        }
+    }
+
+    @Test void delegatedTaskCannotBypassManagedGatewayAndRevocationSurvivesRestart()throws Exception{
+        String other="restart-fixture-other",workerB="restart-fixture-worker-b";
+        try(var pg=EmbeddedPostgres.builder().setServerConfig("unix_socket_directories","").start()){
+            String workspaceId,delegationId,taskId,route,promoteBody;
+            try(var first=start(pg,true)){
+                var json=first.getBean(ObjectMapper.class);
+                assertThat(request(first,"POST","/v1/tasks",CALLER,json.writeValueAsString(
+                    new CreateTask("cap.validate-artifact","1.0.0","artifact://sample@v1","workspace-owner"))).code()).isEqualTo(201);
+                var reg=request(first,"POST","/v1/worker-gateway/registrations",WORKER,json.writeValueAsString(new Register("owner-restart",WorkerGateway.DIRECT,WorkerGateway.VERSION)));
+                assertThat(reg.code()).isEqualTo(200);String prefix="/v1/worker-gateway/registrations/"+reg.field("$.registrationId");
+                var claim=request(first,"POST",prefix+"/leases:acquire",WORKER,json.writeValueAsString(new Claim("owner-restart")));
+                assertThat(claim.code()).isEqualTo(200);var owned=json.readValue(claim.body(),ManagedLease.class);
+                workspaceId=owned.binding().workspaceId();
+                assertThat(request(first,"POST",prefix+"/leases/"+owned.lease().attemptId()+"/events",WORKER,
+                    json.writeValueAsString(new io.agentpoc.worker.InProcessToolRuntime().execute(owned))).code()).isEqualTo(200);
+                var permission=request(first,"POST","/v1/workspaces/"+workspaceId+"/delegations",CALLER,
+                    json.writeValueAsString(new Issue("restart-share","agent-02",1,WorkspaceContract.SEED,"outputs/shared.txt",600)));
+                assertThat(permission.code()).isEqualTo(200);delegationId=permission.field("$.delegationId");
+                var admitted=request(first,"POST","/v1/workspaces/"+workspaceId+"/delegated-tasks",other,
+                    json.writeValueAsString(new DelegatedTaskRequest(delegationId,new CreateTask("cap.validate-artifact","1.0.0","artifact://sample@v1","delegate-pending"))));
+                assertThat(admitted.code()).isEqualTo(201);taskId=admitted.field("$.admission.task.controlTaskId");
+            }
+            // Legacy compatibility mode is deliberately enabled; delegated Task is still managed-only.
+            try(var second=start(pg,false)){
+                var json=second.getBean(ObjectMapper.class);
+                assertThat(request(second,"POST","/v1/worker-leases:acquire",workerB,null).code()).isEqualTo(204);
+                var reg=request(second,"POST","/v1/worker-gateway/registrations",workerB,json.writeValueAsString(new Register("delegate-restart",WorkerGateway.PROCESS,WorkerGateway.VERSION)));
+                assertThat(reg.code()).isEqualTo(200);String prefix="/v1/worker-gateway/registrations/"+reg.field("$.registrationId");
+                var claim=request(second,"POST",prefix+"/leases:acquire",workerB,json.writeValueAsString(new Claim("delegate-restart")));
+                assertThat(claim.code()).isEqualTo(200);var leased=json.readValue(claim.body(),ManagedLease.class);
+                assertThat(leased.lease().controlTaskId()).isEqualTo(taskId);
+                assertThat(leased.binding().workspaceId()).isEqualTo(workspaceId);
+                assertThat(leased.binding().workspaceDelegationId()).isEqualTo(delegationId);
+                route=prefix+"/leases/"+leased.lease().attemptId()+"/workspace";
+                var granted=request(second,"POST","/v1/workspaces/"+workspaceId+"/write-grants",other,
+                    json.writeValueAsString(new GrantRequest(leased.lease().attemptId(),1,1,"outputs/shared.txt")));
+                assertThat(granted.code()).isEqualTo(200);var g=json.readValue(granted.body(),Grant.class);
+                try(var layer=new WorkspaceFileLayer(leased)){
+                    var stage=layer.stage(g,"staged before revocation".getBytes(java.nio.charset.StandardCharsets.UTF_8));
+                    assertThat(request(second,"POST",route+"/stage",workerB,json.writeValueAsString(stage)).code()).isEqualTo(200);
+                    promoteBody=json.writeValueAsString(new Promote(1,g.grantId(),1,stage.contentDigest()));
+                }
+                assertThat(request(second,"POST","/v1/workspaces/"+workspaceId+"/delegations/"+delegationId+":revoke",CALLER,null).code()).isEqualTo(200);
+            }
+            try(var third=start(pg,true)){
+                assertThat(request(third,"GET","/v1/workspaces/"+workspaceId+"/delegations/"+delegationId+"/files?path=inputs/seed.txt",other,null).code()).isEqualTo(403);
+                assertThat(request(third,"POST",route+"/promote",workerB,promoteBody).code()).isEqualTo(403);
+                assertThat(request(third,"GET",route+"/files?leaseEpoch=1&path=inputs/seed.txt",workerB,null).code()).isEqualTo(403);
+                var db=third.getBean(JdbcTemplate.class);
+                assertThat(db.queryForObject("SELECT revision FROM cp_workspace WHERE workspace_id=?",Long.class,workspaceId)).isEqualTo(1);
+                assertThat(db.queryForObject("SELECT count(*) FROM cp_workspace_delegation WHERE revoked_at IS NOT NULL",Long.class)).isEqualTo(1);
+                assertThat(db.queryForObject("SELECT count(*) FROM cp_workspace_artifact",Long.class)).isEqualTo(1);
+                assertThat(db.queryForObject("SELECT count(*) FROM cp_workspace_stage",Long.class)).isEqualTo(1);
+                assertThat(db.queryForObject("SELECT count(*) FROM cp_inbox",Long.class)).isEqualTo(1);
             }
         }
     }
