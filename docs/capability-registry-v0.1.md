@@ -1,6 +1,6 @@
 # 02｜Capability & Registry 评审草案
 
-状态：Proposal（待评审）。前置原则见 [Identity & Assignment](identity-assignment-v0.1.md)，总览见 [控制面 v0.1](control-plane-v0.1.md)。
+状态：核心原则已确认（2026-12-29），接口候选与验收待细化。前置原则见 [Identity & Assignment](identity-assignment-v0.1.md)，总览见 [控制面 v0.1](control-plane-v0.1.md)。
 
 ## ADR-02：能力是契约，Agent 是能力提供者，Registry 是发现与解析机制
 
@@ -154,12 +154,12 @@ sequenceDiagram
 
 未运行真实实现测试。建议选择一个完全合成 Capability 先验证正向与负向路径，无须确定业务领域。
 
-## 待评审的三个原则
+## 已确认的三个原则（2026-12-29）
 
 1. Capability 定义与提供者、实际执行入口分离；一个能力可由多个 Agent 或非 Agent 执行入口提供。
 2. Registry 拆成注册、摄取、发现、解析证据；发现不等于执行授权。
 3. Capability Resolver 做确定性匹配，Organizational Agent 做业务选择，Runtime Scheduler 做实例调度。三者不应成为一个服务的职责混杂。
 
-确认后进入 Delegation & Policy 模块。未决定 Capability 的业务粒度、版本策略细节与选择权优先级。
+以上三个原则已确认；进入 Delegation & Policy 模块。未决定 Capability 的业务粒度、版本策略细节与选择权优先级。
 
 参考：[A2A 1.0](https://a2a-protocol.org/v1.0.0/specification/) 与 [Google Agent Registry 数据模型](https://docs.cloud.google.com/agent-registry/data-model)，仅作为协议映射与注册/发现分层参考。
