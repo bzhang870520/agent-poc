@@ -23,7 +23,8 @@ public class FixtureIdentity {
                            @Value("${poc.approver-token:}") String approver,
                            @Value("${poc.worker-b-token:}") String workerB,
                            @Value("${poc.worker-harness-token:}") String harness,
-                           @Value("${poc.worker-remote-token:}") String remote) {
+                           @Value("${poc.worker-remote-token:}") String remote,
+                           @Value("${poc.worker-dsh-token:}") String dsh) {
         if (caller.isBlank() || other.isBlank() || worker.isBlank() || denied.isBlank()
                 || java.util.Set.of(caller, other, worker, denied).size() != 4) {
             throw new IllegalArgumentException("Distinct, nonempty PoC fixture tokens required");
@@ -37,6 +38,7 @@ public class FixtureIdentity {
         optional(configured,workerB,new Principal("tenant-01","worker-02",PrincipalType.WORKER));
         optional(configured,harness,new Principal("tenant-01","worker-03",PrincipalType.WORKER));
         optional(configured,remote,new Principal("tenant-01","worker-04",PrincipalType.WORKER));
+        optional(configured,dsh,new Principal("tenant-01","worker-05",PrincipalType.WORKER));
         principals=Map.copyOf(configured);
     }
 

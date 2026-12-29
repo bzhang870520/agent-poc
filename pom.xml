@@ -12,6 +12,17 @@
   </dependencies>
   <build><plugins><plugin><groupId>org.springframework.boot</groupId><artifactId>spring-boot-maven-plugin</artifactId></plugin></plugins></build>
   <profiles>
+    <!-- Optional cross-runtime acceptance: install the pinned dsh-worker lockfile first. -->
+    <profile>
+      <id>dsh</id>
+      <build><plugins><plugin>
+        <groupId>org.codehaus.mojo</groupId><artifactId>build-helper-maven-plugin</artifactId><version>3.6.1</version>
+        <executions>
+          <execution><id>dsh-source</id><phase>generate-sources</phase><goals><goal>add-source</goal></goals><configuration><sources><source>src/dsh/java</source></sources></configuration></execution>
+          <execution><id>dsh-tests</id><phase>generate-test-sources</phase><goals><goal>add-test-source</goal></goals><configuration><sources><source>src/dsh-test/java</source></sources></configuration></execution>
+        </executions>
+      </plugin></plugins></build>
+    </profile>
     <profile>
       <id>agentscope</id>
       <dependencies>

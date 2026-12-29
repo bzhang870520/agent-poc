@@ -18,8 +18,8 @@ import java.util.*;
 @Service
 public class WorkerGateway {
     public static final String WORKER_TYPE="TOOL_EXECUTOR";
-    public static final String DIRECT="IN_PROCESS_TOOL", PROCESS="JAVA_SUBPROCESS", HARNESS="AGENTSCOPE_HARNESS", REMOTE="A2A_OUTBOUND";
-    public static final String VERSION="1.0.0", HARNESS_VERSION="2.0.5", PROFILE="read-only-validation@1", LOCAL_GRAPH="graph-local@1", REMOTE_GRAPH="graph-a2a@1";
+    public static final String DIRECT="IN_PROCESS_TOOL", PROCESS="JAVA_SUBPROCESS", HARNESS="AGENTSCOPE_HARNESS", REMOTE="A2A_OUTBOUND", DSH="DSH_HARNESS";
+    public static final String VERSION="1.0.0", HARNESS_VERSION="2.0.5", DSH_VERSION="0.4.0-rc.1", PROFILE="read-only-validation@1", LOCAL_GRAPH="graph-local@1", REMOTE_GRAPH="graph-a2a@1";
     public record Register(String instanceKey,String runtimeKind,String runtimeVersion) {}
     public record Heartbeat(long sequence) {}
     public record Claim(String claimKey,String runtimeProfile) {public Claim(String claimKey){this(claimKey,null);}}
@@ -52,14 +52,14 @@ public class WorkerGateway {
         r.getLong("generation"),r.getString("instance_key"),r.getString("runtime_kind"),r.getString("runtime_version"),
         r.getLong("heartbeat_seq"),instant(r,"expires_at"),r.getBoolean("live"));
     private static String approvedKind(Principal worker){
-        return switch(worker.principalId()){case "worker-01"->DIRECT;case "worker-02"->PROCESS;case "worker-03"->HARNESS;case "worker-04"->REMOTE;default->throw Failure.forbidden();};
+        return switch(worker.principalId()){case "worker-01"->DIRECT;case "worker-02"->PROCESS;case "worker-03"->HARNESS;case "worker-04"->REMOTE;case "worker-05"->DSH;default->throw Failure.forbidden();};
     }
     private static List<String> profiles(String kind){return switch(kind){
         case DIRECT -> List.of(PROFILE,LOCAL_GRAPH);case PROCESS -> List.of(PROFILE);
-        case HARNESS -> List.of(LOCAL_GRAPH);case REMOTE -> List.of(REMOTE_GRAPH);default -> throw Failure.forbidden();
+        case HARNESS,DSH -> List.of(LOCAL_GRAPH);case REMOTE -> List.of(REMOTE_GRAPH);default -> throw Failure.forbidden();
     };}
-    private static String workerType(String kind){return switch(kind){case HARNESS,REMOTE -> "GENERAL_AGENT";default -> WORKER_TYPE;};}
-    private static String version(String kind){return HARNESS.equals(kind)?HARNESS_VERSION:VERSION;}
+    private static String workerType(String kind){return switch(kind){case HARNESS,REMOTE,DSH -> "GENERAL_AGENT";default -> WORKER_TYPE;};}
+    public static String runtimeVersion(String kind){return switch(kind){case HARNESS -> HARNESS_VERSION;case DSH -> DSH_VERSION;default -> VERSION;};}
     private void checkWorker(Principal worker){policy.checkExecution(worker,FixtureRegistry.BINDING);approvedKind(worker);}
     private String lockSlot(Principal worker,boolean create){
         checkWorker(worker);
@@ -83,7 +83,7 @@ public class WorkerGateway {
     private static Registration view(Reg r){return new Registration(r.id(),r.worker(),r.generation(),r.instance(),r.kind(),r.version(),
         r.sequence(),r.expiry(),profiles(r.kind()).getFirst(),workerType(r.kind()),r.live(),profiles(r.kind()));}
     public Registration register(Principal worker,Register b){
-        if(b==null||!key(b.instanceKey())||b.runtimeKind()==null||!version(b.runtimeKind()).equals(b.runtimeVersion()))throw Failure.bad("Invalid fixture runtime registration");
+        if(b==null||!key(b.instanceKey())||b.runtimeKind()==null||!runtimeVersion(b.runtimeKind()).equals(b.runtimeVersion()))throw Failure.bad("Invalid fixture runtime registration");
         checkWorker(worker);
         if(!approvedKind(worker).equals(b.runtimeKind()))throw Failure.forbidden();
         return tx.execute(s->{

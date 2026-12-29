@@ -3,3 +3,5 @@ target/
 .env
 .idea/
 *.iml
+
+/dsh-worker/node_modules/

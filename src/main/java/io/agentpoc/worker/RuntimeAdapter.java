@@ -16,7 +16,7 @@ public interface RuntimeAdapter {
     default Completion execute(ManagedLease managed)throws IOException,InterruptedException{
         if(managed==null||managed.lease()==null||managed.binding()==null)throw new IOException("Missing managed binding");
         var lease=managed.lease();var binding=managed.binding();
-        String version=WorkerGateway.HARNESS.equals(kind())?WorkerGateway.HARNESS_VERSION:WorkerGateway.VERSION;
+        String version=WorkerGateway.runtimeVersion(kind());
         if(!kind().equals(binding.runtimeKind())||!version.equals(binding.runtimeVersion())||
                 !"READ_ONLY".equals(binding.workspaceAccess())||!FixtureRegistry.VERSION.equals(lease.capabilityVersion())||
                 !validSeed(lease.inputArtifactRef()))throw new IOException("Runtime binding or immutable input incompatible");
