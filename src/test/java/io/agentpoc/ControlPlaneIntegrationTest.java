@@ -6,6 +6,10 @@ import io.agentpoc.a2a.A2AWorkerClient;
 import io.agentpoc.a2a.A2AWorkerClient.RegisteredPeer;
 import io.agentpoc.domain.Contracts.*;
 import io.agentpoc.graph.GraphService;
+import io.agentpoc.intelligence.*;
+import io.agentpoc.policy.FixturePolicy;
+import org.springframework.transaction.support.TransactionTemplate;
+import org.springframework.transaction.support.TransactionSynchronizationManager;
 import tools.jackson.databind.ObjectMapper;
 import java.net.InetSocketAddress;
 import java.nio.charset.StandardCharsets;
@@ -51,6 +55,7 @@ class ControlPlaneIntegrationTest {
         r.add("poc.other-token",()->OTHER);
         r.add("poc.worker-token",()->WORKER);
         r.add("poc.denied-token",()->DENIED);
+        r.add("poc.openai.enabled",()->false);
     }
     @BeforeEach void clean(){
         db.execute("TRUNCATE cp_task,cp_plan_proposal CASCADE");
@@ -481,6 +486,40 @@ class ControlPlaneIntegrationTest {
         }
         assertThat(count("cp_graph")).isEqualTo(1);assertThat(count("cp_task")).isEqualTo(2);assertThat(count("cp_dispatch")).isEqualTo(1);
         var p=claim();assertThat(finish(p,local(p)).status()).isEqualTo(200);
+        assertThat(count("cp_inbox")).isEqualTo(1);
+    }
+
+    @Autowired TransactionTemplate tx;
+    @Autowired PlanningCatalog planningCatalog;
+    @Autowired ConditionProvider conditionProvider;
+    @Autowired FixturePolicy fixturePolicy;
+    @Autowired PlanGraphCompiler planCompiler;
+    @Autowired GraphService graphs;
+    @Test void modelNotEnabledAndModelFixtureProposalUsesSameControlPlaneGate()throws Exception{
+        var disabled=request("POST","/v1/plans:propose",CALLER,json.writeValueAsString(Map.of("goalId","goal.prepared",
+            "inputArtifactRef","artifact://sample@v1","plannerKind","OPENAI_DIRECT")));
+        assertThat(disabled.status()).isEqualTo(503);assertThat(count("cp_plan_proposal")).isZero();assertThat(count("cp_task")).isZero();
+        var actor=new Principal("tenant-01","agent-01",PrincipalType.AGENT);
+        var bogus=new OpenAiPlanner(json,"fixture-model",body->{
+            assertThat(TransactionSynchronizationManager.isActualTransactionActive()).isFalse();
+            return OpenAiPlannerTest.response(json,"FOUND",List.of("combine"));
+        });
+        var service=new PlanService(db,tx,json,List.of(bogus),planningCatalog,conditionProvider,fixturePolicy,planCompiler,graphs);
+        var bogusPlan=service.propose(actor,new PlanService.Propose("goal.combined","artifact://sample@v1",List.of(),"OPENAI_DIRECT"));
+        assertThat(bogusPlan.metrics().modelCalls()).isEqualTo(1);
+        assertThat(admitPlan(bogusPlan.planId(),"invalid-model-plan",CALLER).status()).isEqualTo(422);
+        assertThat(count("cp_task")).isZero();assertThat(count("cp_dispatch")).isZero();
+        var valid=new OpenAiPlanner(json,"fixture-model",body->{
+            assertThat(TransactionSynchronizationManager.isActualTransactionActive()).isFalse();
+            return OpenAiPlannerTest.response(json,"FOUND",List.of("prepare"));
+        });
+        var validService=new PlanService(db,tx,json,List.of(valid),planningCatalog,conditionProvider,fixturePolicy,planCompiler,graphs);
+        var p=validService.propose(actor,new PlanService.Propose("goal.prepared","artifact://sample@v1",List.of(),"OPENAI_DIRECT"));
+        var stored=request("GET","/v1/plans/"+p.planId(),CALLER,null);
+        assertThat(stored.field("$.plannerKind")).isEqualTo("OPENAI_DIRECT");assertThat(stored.field("$.metrics.inputTokens")).isEqualTo("123");
+        var a=admitPlan(p.planId(),"valid-model-plan",CALLER);assertThat(a.status()).isEqualTo(201);
+        var lease=claim();assertThat(finish(lease,local(lease)).status()).isEqualTo(200);
+        assertThat(request("GET","/v1/tasks/"+a.field("$.graph.rootTaskId"),CALLER,null).field("$.status")).isEqualTo("COMPLETED");
         assertThat(count("cp_inbox")).isEqualTo(1);
     }
 }

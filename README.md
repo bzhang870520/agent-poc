@@ -1,6 +1,6 @@
 # agent-poc
 
-Enterprise Agent control-plane proof of concept. 当前实现 M0/M1/M2/M3/M4，Java + Spring Boot + PostgreSQL。
+Enterprise Agent control-plane proof of concept. 当前实现 M0/M1/M2/M3/M4/M5 adapter（真实 LLM 对照待凭证），Java + Spring Boot + PostgreSQL。
 
 - [架构总览](docs/control-plane-v0.1.md)
 - [最小 PoC 范围](docs/integration-review-poc-v0.1.md)
@@ -8,5 +8,6 @@ Enterprise Agent control-plane proof of concept. 当前实现 M0/M1/M2/M3/M4，J
 - [M2 TaskGraph / A2A 验收记录](docs/implementation-m2.md)
 - [M3 授权、审批与恢复验收](docs/implementation-m3.md)
 - [M4 GOAP 与 TaskGraph 验收](docs/implementation-m4.md)
+- [M5 Embabel Adapter / LLM 对照](docs/implementation-m5.md)
 
 本项目使用完全合成数据和 fixture 身份，不可直接用于生产。
