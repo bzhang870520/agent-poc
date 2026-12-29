@@ -57,3 +57,21 @@ tests/integration
 ## 立即下一步
 
 确认 Go + PostgreSQL 后，先在独立实现分支编写 M0/M1 的接口、最小事务存储和单节点测试，不在当前文档 PR 中堆叠代码。保留 TaskGraph 模型，后续 M2 加入真实 A2A binding 与四节点图、M3 验证故障与治理。当前未安装依赖、运行代码、部署服务或合并 main。
+
+
+## Java 等价路线补充（2026-12-29，备选待确认）
+
+若以长期企业平台整合为主要目标，Java 是同样合理、甚至更合适的选项。控制面合同和 P01–P08 不变：
+
+| 组件 | Java 选择 |
+|---|---|
+| JDK | OpenJDK 25 LTS，使用受支持的发行版与固定补丁 |
+| 应用/模块 | Spring Boot + Spring Modulith（或显式模块 API）；[Boot 当前文档](https://docs.spring.io/spring-boot/system-requirements.html)支持 Java 25；依据 [Modulith 兼容矩阵](https://docs.spring.io/spring-modulith/reference/appendix.html)选匹配版本 |
+| 领域模型 | Java record/class、enum、interface；模块化命令、事件、状态归约器及类型化 ports |
+| 存储与 outbox | PostgreSQL + Spring JDBC/显式事务；[Spring Modulith 事件发布日志](https://docs.spring.io/spring-modulith/reference/events.html)可参考，但不能新增第二个权威任务日志；先明确一致性事务 |
+| 并发与 Worker | 请求与 I/O 可考虑虚拟线程；严格保持租约、权限、事务与资源池边界，不将虚拟线程等同于持久执行或自动正确性 |
+| A2A | 官方 [Java SDK v1.6.0.Final](https://github.com/a2aproject/a2a-java/releases/tag/v1.6.0.Final)；核心客户端/服务器接口为协议适配，不替代企业 TaskStore。官方参考服务器以 Quarkus 为主，Jakarta 可选；[Spring Boot 集成提案](https://github.com/a2aproject/a2a-java/issues/964)不能视为官方现成支持，需验证实际 Spring 适配，或先独立 Quarkus 测试 Agent 服务 |
+| 执行面 | AgentScope Java / ADK Java 为可替换 Worker 侧候选；DSH、Codex 和其他语言 Worker 通过同一契约接入 |
+| 可扩展性 | 首版使用 Java 接口/DI/类型化 Extension Registry；需要外部独立 JAR 插件或模块热替换时再比较 PF4J/OSGi，不把 OSGi 或 Cordis 当作安全隔离边界 |
+
+推荐用 Spring Modulith 的 [结构校验](https://docs.spring.io/spring-modulith/reference/verification.html)或架构测试保护模块 API、阻止循环依赖与直接引用另一模块内部实现。先以确定性策略与假 Worker 实现 P01–P08；不是在控制面直接嵌入 AgentScope 或 Google ADK。Java 路线的主要代价是更多 JVM/框架和 A2A transport 适配复杂度，收益在于强类型领域建模、企业 IAM/事务体系、同生态 Runtime 适配和长期工程维护。两种语言均未跑项目实际压测，取舍是架构判断。
