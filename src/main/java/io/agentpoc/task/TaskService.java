@@ -8,6 +8,7 @@ import io.agentpoc.governance.GovernanceService;
 import tools.jackson.databind.ObjectMapper;
 import io.agentpoc.policy.FixturePolicy;
 import io.agentpoc.registry.FixtureRegistry;
+import io.agentpoc.worker.WorkspaceDelegationStore;
 import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.jdbc.core.RowMapper;
 import org.springframework.stereotype.Service;
@@ -35,10 +36,11 @@ public class TaskService {
     private final ObjectMapper json;
     private final A2ADispatchService a2a;
     private final boolean managedM1Required;
+    private final WorkspaceDelegationStore workspaceDelegations;
 
-    public TaskService(JdbcTemplate db, TransactionTemplate tx, FixtureRegistry registry, FixturePolicy policy, GraphService graphs, ObjectMapper json,A2ADispatchService a2a,
+    public TaskService(JdbcTemplate db, TransactionTemplate tx, FixtureRegistry registry, FixturePolicy policy, GraphService graphs, ObjectMapper json,A2ADispatchService a2a,WorkspaceDelegationStore workspaceDelegations,
                        @Value("${poc.worker-gateway.required:true}") boolean managedM1Required) {
-        this.db = db; this.tx = tx; this.registry = registry; this.policy = policy; this.graphs=graphs; this.json=json; this.a2a=a2a;this.managedM1Required=managedM1Required;
+        this.db = db; this.tx = tx; this.registry = registry; this.policy = policy; this.graphs=graphs; this.json=json; this.a2a=a2a;this.managedM1Required=managedM1Required;this.workspaceDelegations=workspaceDelegations;
     }
 
     private record TaskRow(TaskView view, String tenant, String caller, String intentHash, String bindingRef) {}
@@ -125,12 +127,12 @@ public class TaskService {
 
     public Optional<Lease> acquire(Principal worker,String profile) {
         if(managedM1Required&&List.of("m1","graph-v1").contains(profile))throw Failure.forbidden();
-        return acquireFixture(worker,profile,"ANY");
+        return acquireFixture(worker,profile,"ANY",false);
     }
     /** Internal M9 gateway call; transaction joins the gateway's binding transaction. */
-    public Optional<Lease> acquireManagedM1(Principal worker){return acquireFixture(worker,"m1","ANY");}
-    public Optional<Lease> acquireManagedGraph(Principal worker,boolean remote){return acquireFixture(worker,"graph-v1",remote?"REMOTE":"LOCAL");}
-    private Optional<Lease> acquireFixture(Principal worker,String profile,String route) {
+    public Optional<Lease> acquireManagedM1(Principal worker){return acquireFixture(worker,"m1","ANY",true);}
+    public Optional<Lease> acquireManagedGraph(Principal worker,boolean remote){return acquireFixture(worker,"graph-v1",remote?"REMOTE":"LOCAL",true);}
+    private Optional<Lease> acquireFixture(Principal worker,String profile,String route,boolean managed) {
         String binding=switch(profile){
             case "m1" -> FixtureRegistry.BINDING;
             case "graph-v1" -> GraphService.BINDING;
@@ -146,14 +148,18 @@ public class TaskService {
                     OR (?='LOCAL' AND t.capability_id IN ('cap.prepare','cap.analyze-local','cap.combine')))
                 AND NOT EXISTS(SELECT 1 FROM cp_graph_node n JOIN cp_plan_node p USING(graph_id,node_id)
                   JOIN cp_planning_catalog c USING(action_id) WHERE n.control_task_id=t.control_task_id AND (n.retired_revision IS NOT NULL OR NOT c.enabled OR c.revision<>p.catalog_revision))
+                AND NOT EXISTS(SELECT 1 FROM cp_workspace_task_delegation td JOIN cp_workspace_delegation wd USING(delegation_id)
+                    WHERE td.control_task_id=t.control_task_id AND (NOT ? OR wd.revoked_at IS NOT NULL OR wd.expires_at<=clock_timestamp()))
                 ORDER BY d.created_at,t.control_task_id LIMIT 1 FOR UPDATE OF d SKIP LOCKED
-                """,TASK,worker.tenantId(),binding,route,route,route);
+                """,TASK,worker.tenantId(),binding,route,route,route,managed);
             if (rows.isEmpty()) return Optional.empty();
             TaskRow selected = rows.getFirst();
             policy.checkExecution(worker,selected.bindingRef());
             String taskId = selected.view().controlTaskId();
             TaskRow task=load(taskId,true);
             graphs.checkCurrentCapability(taskId);
+            var delegated=workspaceDelegations.requireForTask(taskId);
+            if(delegated!=null&&(!managed||!"m1".equals(profile)))throw Failure.forbidden();
             if (task.view().status()!=TaskState.ACCEPTED) throw Failure.conflict("Task is not claimable");
             String attemptId=id();
             long epoch=db.queryForObject("SELECT COALESCE(max(lease_epoch),0)+1 FROM cp_attempt WHERE control_task_id=?",Long.class,taskId);
@@ -222,6 +228,9 @@ public class TaskService {
                     || !"RUNNING".equals(attempt.status()) || task.view().status()!=TaskState.RUNNING) {
                 throw Failure.conflict("Attempt or lease is stale");
             }
+            // A new completion under delegated workspace access must still have live authorization.
+            // Exact historical receipt replay above emits no new result or business effect.
+            workspaceDelegations.requireForTask(attempt.taskId());
             // Real M1 result contract is synthetic, read-only and deterministic; not a business side effect.
             graphs.checkCurrentCapability(attempt.taskId());
             GraphWork graphWork=graphs.work(attempt.taskId());

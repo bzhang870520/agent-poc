@@ -12,6 +12,7 @@ import java.nio.charset.StandardCharsets;
 import java.util.concurrent.atomic.AtomicInteger;
 import io.agentpoc.worker.WorkerGateway.*;
 import io.agentpoc.worker.WorkspaceContract.*;
+import io.agentpoc.worker.WorkspaceDelegationContract.*;
 import java.nio.file.Files;
 import io.zonky.test.db.postgres.embedded.EmbeddedPostgres;
 import org.junit.jupiter.api.*;
@@ -464,5 +465,151 @@ class WorkerGatewayIntegrationTest {
         assertThat(contents(read(call("GET",ownerFile(next,OUTPUT),CALLER,null),Snapshot.class))).isEqualTo("replacement bytes");
         assertThat(count("cp_workspace_stage")).isEqualTo(2);assertThat(count("cp_workspace_artifact")).isEqualTo(2);
         assertThat(count("cp_artifact")).isZero();assertThat(count("cp_inbox")).isZero();
+    }
+
+    private static final String DELEGATED_OUTPUT="outputs/delegated.txt";
+    private String workspaceBase(ManagedLease l){return "/v1/workspaces/"+l.binding().workspaceId();}
+    private String delegationRoute(ManagedLease l,Delegation d){return workspaceBase(l)+"/delegations/"+d.delegationId();}
+    private Delegation delegate(ManagedLease owner,String key,long revision,String read,String write)throws Exception{
+        return read(post(workspaceBase(owner)+"/delegations",CALLER,new Issue(key,"agent-02",revision,read,write,600)),Delegation.class);
+    }
+    private DelegatedTaskRequest delegatedRequest(Delegation d,String key){
+        return new DelegatedTaskRequest(d.delegationId(),new CreateTask("cap.validate-artifact","1.0.0","artifact://sample@v1",key));
+    }
+    private DelegatedTask admitDelegate(ManagedLease owner,Delegation d,String key)throws Exception{
+        var response=post(workspaceBase(owner)+"/delegated-tasks",OTHER,delegatedRequest(d,key));
+        assertThat(response.status()).withFailMessage(response.body()).isEqualTo(201);return json.readValue(response.body(),DelegatedTask.class);
+    }
+    @Test @Timeout(30) void crossAgentDelegationPinsRevisionAndPathWithoutImpersonatingOwner()throws Exception{
+        task(CALLER,"owner-workspace");var a=register(W1,"owner",DIRECT);var b=register(W2,"delegate",PROCESS);
+        var owned=acquire(a,W1,"owner");
+        var privateGrant=grant(owned,"outputs/private.txt");
+        try(var layer=new WorkspaceFileLayer(owned)){
+            var stage=layer.stage(privateGrant,bytes("owner-only synthetic bytes"));
+            read(post(workspace(a,owned)+"/stage",W1,stage),Stage.class);
+            assertThat(read(post(workspace(a,owned)+"/promote",W1,promotion(privateGrant,stage)),Promotion.class).artifact().revision()).isEqualTo(2);
+        }
+        complete(a,W1,owned,new InProcessToolRuntime().execute(owned));
+        assertThat(call("GET",ownerFile(owned,"outputs/private.txt"),OTHER,null).status()).isEqualTo(404);
+        var issue=new Issue("cross-agent","agent-02",2,WorkspaceContract.SEED,DELEGATED_OUTPUT,600);
+        var d=read(post(workspaceBase(owned)+"/delegations",CALLER,issue),Delegation.class);
+        assertThat(d.state()).isEqualTo("ACTIVE");
+        assertThat(read(post(workspaceBase(owned)+"/delegations",CALLER,issue),Delegation.class)).isEqualTo(d);
+        assertThat(post(workspaceBase(owned)+"/delegations",CALLER,new Issue("cross-agent","agent-02",2,WorkspaceContract.SEED,OUTPUT,600)).status()).isEqualTo(409);
+        assertThat(post(workspaceBase(owned)+"/delegations",OTHER,new Issue("onward","agent-01",2,WorkspaceContract.SEED,OUTPUT,600)).status()).isEqualTo(404);
+        assertThat(post(delegationRoute(owned,d)+":revoke",OTHER,null).status()).isEqualTo(404);
+        assertThat(call("GET",delegationRoute(owned,d)+"/files?path=outputs/private.txt",OTHER,null).status()).isEqualTo(403);
+        assertThat(contents(read(call("GET",delegationRoute(owned,d)+"/files?path="+WorkspaceContract.SEED,OTHER,null),Snapshot.class))).isEqualTo("artifact://sample@v1");
+        assertThat(post(workspaceBase(owned)+"/delegated-tasks",CALLER,delegatedRequest(d,"wrong-agent")).status()).isEqualTo(404);
+        assertThat(post(workspaceBase(owned)+"/delegated-tasks",OTHER,new DelegatedTaskRequest(d.delegationId(),
+            new CreateTask("cap.validate-artifact","1.0.0","artifact://different@v1","wrong-seed"))).status()).isEqualTo(403);
+        var admitted=admitDelegate(owned,d,"delegate-task");
+        assertThat(post(workspaceBase(owned)+"/delegated-tasks",OTHER,delegatedRequest(d,"delegate-task")).status()).isEqualTo(200);
+        var delegated=acquire(b,W2,"delegate-task");
+        assertThat(delegated.lease().controlTaskId()).isEqualTo(admitted.admission().task().controlTaskId());
+        assertThat(delegated.binding().workspaceDelegationId()).isEqualTo(d.delegationId());
+        assertThat(delegated.binding().workspaceId()).isEqualTo(owned.binding().workspaceId());
+        assertThat(delegated.binding().sessionId()).isNotEqualTo(owned.binding().sessionId());
+        assertThat(delegated.binding().workspaceRevision()).isEqualTo(2);
+        assertThat(count("cp_workspace")).isEqualTo(1);
+        assertThat(call("GET","/v1/tasks/"+delegated.lease().controlTaskId(),CALLER,null).status()).isEqualTo(404);
+        assertThat(call("GET","/v1/tasks/"+delegated.lease().controlTaskId(),OTHER,null).status()).isEqualTo(200);
+        var seed=snapshot(b,delegated,W2,WorkspaceContract.SEED);
+        assertThat(seed.snapshotRevision()).isEqualTo(2);
+        assertThat(call("GET",workspace(b,delegated)+"/files?leaseEpoch=1&path=outputs/private.txt",W2,null).status()).isEqualTo(403);
+        assertThat(post(grants(delegated),CALLER,grantRequest(delegated,DELEGATED_OUTPUT)).status()).isEqualTo(404);
+        assertThat(post(grants(delegated),OTHER,grantRequest(delegated,"outputs/private.txt")).status()).isEqualTo(403);
+        var scoped=read(post(grants(delegated),OTHER,grantRequest(delegated,DELEGATED_OUTPUT)),Grant.class);
+        try(var layer=new WorkspaceFileLayer(delegated)){
+            assertThat(Files.readString(layer.materialize(seed))).isEqualTo("artifact://sample@v1");
+            var stage=layer.stage(scoped,bytes("organization agent generated synthetic output"));
+            read(post(workspace(b,delegated)+"/stage",W2,stage),Stage.class);
+            var published=read(post(workspace(b,delegated)+"/promote",W2,promotion(scoped,stage)),Promotion.class);
+            assertThat(published.artifact().revision()).isEqualTo(3);
+            assertThat(read(post(workspace(b,delegated)+"/promote",W2,promotion(scoped,stage)),Promotion.class).replayed()).isTrue();
+        }
+        assertThat(contents(read(call("GET",ownerFile(owned,DELEGATED_OUTPUT),CALLER,null),Snapshot.class))).isEqualTo("organization agent generated synthetic output");
+        assertThat(call("GET",delegationRoute(owned,d)+"/files?path="+DELEGATED_OUTPUT,OTHER,null).status()).isEqualTo(403);
+        assertThat(call("GET",ownerFile(owned,DELEGATED_OUTPUT),OTHER,null).status()).isEqualTo(404);
+        assertThat(snapshot(b,delegated,W2,WorkspaceContract.SEED).snapshotRevision()).isEqualTo(2);
+        var completed=new JavaSubprocessRuntime().execute(delegated);
+        complete(b,W2,delegated,completed);
+        assertThat(read(post(delegationRoute(owned,d)+":revoke",CALLER,null),Delegation.class).state()).isEqualTo("REVOKED");
+        assertThat(call("GET",delegationRoute(owned,d)+"/files?path="+WorkspaceContract.SEED,OTHER,null).status()).isEqualTo(403);
+        assertThat(contents(read(call("GET",ownerFile(owned,DELEGATED_OUTPUT),CALLER,null),Snapshot.class))).isEqualTo("organization agent generated synthetic output");
+        assertThat(complete(b,W2,delegated,completed).replayed()).isTrue(); // receipt only; no new result after revoke
+        assertThat(count("cp_artifact")).isEqualTo(2);assertThat(count("cp_inbox")).isEqualTo(2);
+        System.out.println("M14 cross-agent: separate principal and Task, shared v2 scoped seed read, denied private path and onward grant; delegated output v3 owner-visible only.");
+    }
+    @Test @Timeout(30) void revocationAfterStagingBlocksReadPromotionCompletionAndReclaim()throws Exception{
+        task(CALLER,"revocable-owner");var a=register(W1,"owner",DIRECT);var b=register(W2,"delegate",PROCESS);
+        var owned=acquire(a,W1,"owner");complete(a,W1,owned,new InProcessToolRuntime().execute(owned));
+        var d=delegate(owned,"revoke-me",1,WorkspaceContract.SEED,DELEGATED_OUTPUT);
+        admitDelegate(owned,d,"revocable-task");var leased=acquire(b,W2,"revocable");
+        var g=read(post(grants(leased),OTHER,grantRequest(leased,DELEGATED_OUTPUT)),Grant.class);
+        StageRequest stage;try(var layer=new WorkspaceFileLayer(leased)){stage=layer.stage(g,bytes("never publish after revoke"));read(post(workspace(b,leased)+"/stage",W2,stage),Stage.class);}
+        var revoked=read(post(delegationRoute(owned,d)+":revoke",CALLER,null),Delegation.class);
+        assertThat(revoked.state()).isEqualTo("REVOKED");
+        assertThat(read(post(delegationRoute(owned,d)+":revoke",CALLER,null),Delegation.class)).isEqualTo(revoked);
+        assertThat(delegate(owned,"revoke-me",1,WorkspaceContract.SEED,DELEGATED_OUTPUT)).isEqualTo(revoked);
+        assertThat(call("GET",delegationRoute(owned,d)+"/files?path="+WorkspaceContract.SEED,OTHER,null).status()).isEqualTo(403);
+        assertThat(call("GET",workspace(b,leased)+"/files?leaseEpoch=1&path="+WorkspaceContract.SEED,W2,null).status()).isEqualTo(403);
+        assertThat(post(grants(leased),OTHER,grantRequest(leased,DELEGATED_OUTPUT)).status()).isEqualTo(403);
+        assertThat(post(workspace(b,leased)+"/stage",W2,stage).status()).isEqualTo(403);
+        assertThat(post(workspace(b,leased)+"/promote",W2,promotion(g,stage)).status()).isEqualTo(403);
+        assertThat(post(attemptPath(b,leased)+":heartbeat",W2,new LeaseHeartbeat(1,1)).status()).isEqualTo(403);
+        assertThat(post(attemptPath(b,leased)+"/events",W2,new JavaSubprocessRuntime().execute(leased)).status()).isEqualTo(403);
+        assertThat(post(path(b)+"/leases:acquire",W2,new Claim("revocable")).status()).isEqualTo(403);
+        assertThat(post(workspaceBase(owned)+"/delegated-tasks",OTHER,delegatedRequest(d,"after-revocation")).status()).isEqualTo(403);
+        assertThat(read(post(attemptPath(b,leased)+":release",W2,new Release(1)),LeaseStatus.class).state()).isEqualTo("EXPIRED");
+        assertThat(post(path(a)+"/leases:reclaim",W1,new Reclaim("revoked-reclaim",leased.lease().attemptId(),1)).status()).isEqualTo(403);
+        assertThat(call("GET",ownerFile(owned,DELEGATED_OUTPUT),CALLER,null).status()).isEqualTo(404);
+        assertThat(count("cp_workspace_artifact")).isEqualTo(1);assertThat(count("cp_workspace_stage")).isEqualTo(1);
+        assertThat(count("cp_artifact")).isEqualTo(1);assertThat(count("cp_inbox")).isEqualTo(1);
+    }
+    @Test void expiredQueuedDelegationIsSkippedAndReadOnlyGrantCannotWrite()throws Exception{
+        task(CALLER,"expiry-owner");var a=register(W1,"owner",DIRECT);var b=register(W2,"delegate",PROCESS);
+        var owned=acquire(a,W1,"owner");complete(a,W1,owned,new InProcessToolRuntime().execute(owned));
+        var d=delegate(owned,"read-only",1,WorkspaceContract.SEED,null);
+        var admitted=admitDelegate(owned,d,"read-only-task");var leased=acquire(b,W2,"read-only");
+        assertThat(snapshot(b,leased,W2,WorkspaceContract.SEED).snapshotRevision()).isEqualTo(1);
+        assertThat(post(grants(leased),OTHER,grantRequest(leased,DELEGATED_OUTPUT)).status()).isEqualTo(403);
+        complete(b,W2,leased,new JavaSubprocessRuntime().execute(leased));
+        var pending=admitDelegate(owned,d,"pending-expired");
+        // Deterministic database clock expiry: do not sleep or renew the grant.
+        db.update("UPDATE cp_workspace_delegation SET expires_at=clock_timestamp()-interval '1 second' WHERE delegation_id=?",d.delegationId());
+        assertThat(delegate(owned,"read-only",1,WorkspaceContract.SEED,null).state()).isEqualTo("EXPIRED");
+        assertThat(call("GET",delegationRoute(owned,d)+"/files?path="+WorkspaceContract.SEED,OTHER,null).status()).isEqualTo(403);
+        assertThat(post(workspaceBase(owned)+"/delegated-tasks",OTHER,delegatedRequest(d,"expired-new")).status()).isEqualTo(403);
+        task(OTHER,"unrelated-owner-task");
+        var own=acquire(b,W2,"unrelated");
+        assertThat(own.lease().controlTaskId()).isNotEqualTo(pending.admission().task().controlTaskId());
+        assertThat(own.binding().workspaceDelegationId()).isNull();
+        assertThat(own.binding().workspaceId()).isNotEqualTo(owned.binding().workspaceId());
+        assertThat(call("GET","/v1/tasks/"+pending.admission().task().controlTaskId(),OTHER,null).field("$.status")).isEqualTo("ACCEPTED");
+        assertThat(post(workspaceBase(owned)+"/delegated-tasks",OTHER,delegatedRequest(d,"unrelated-owner-task")).status()).isEqualTo(403);
+        assertThat(count("cp_workspace")).isEqualTo(2);assertThat(count("cp_workspace_task_delegation")).isEqualTo(2);
+    }
+    @Test @Timeout(30) void concurrentRevocationAndPromotionSerializeOnDelegationRow()throws Exception{
+        task(CALLER,"race-owner");var a=register(W1,"owner",DIRECT);var b=register(W2,"delegate",PROCESS);
+        var owned=acquire(a,W1,"owner");complete(a,W1,owned,new InProcessToolRuntime().execute(owned));
+        var d=delegate(owned,"race",1,WorkspaceContract.SEED,DELEGATED_OUTPUT);
+        admitDelegate(owned,d,"race-task");var leased=acquire(b,W2,"race");
+        var g=read(post(grants(leased),OTHER,grantRequest(leased,DELEGATED_OUTPUT)),Grant.class);
+        StageRequest stage;try(var layer=new WorkspaceFileLayer(leased)){stage=layer.stage(g,bytes("race candidate"));read(post(workspace(b,leased)+"/stage",W2,stage),Stage.class);}
+        Response promoted,revoked;
+        try(var pool=Executors.newFixedThreadPool(2)){
+            var gate=new CountDownLatch(1);
+            var left=pool.submit(()->{gate.await();return post(workspace(b,leased)+"/promote",W2,promotion(g,stage));});
+            var right=pool.submit(()->{gate.await();return post(delegationRoute(owned,d)+":revoke",CALLER,null);});
+            gate.countDown();promoted=left.get(20,TimeUnit.SECONDS);revoked=right.get(20,TimeUnit.SECONDS);
+        }
+        assertThat(revoked.status()).isEqualTo(200);
+        assertThat(promoted.status()).isIn(200,403);
+        assertThat(count("cp_workspace_artifact")).isEqualTo(promoted.status()==200?2:1);
+        assertThat(post(workspace(b,leased)+"/promote",W2,promotion(g,stage)).status()).isEqualTo(403);
+        assertThat(call("GET",delegationRoute(owned,d)+"/files?path="+WorkspaceContract.SEED,OTHER,null).status()).isEqualTo(403);
+        assertThat(count("cp_artifact")).isEqualTo(1);assertThat(count("cp_inbox")).isEqualTo(1);
+        System.out.println("M14 revoke/promotion race: promotion status="+promoted.status()+", revoke committed; no post-revoke publication.");
     }
 }

@@ -452,3 +452,24 @@ INSERT INTO cp_workspace_artifact(artifact_id,workspace_id,path,revision,content
 SELECT workspace_id||':seed',workspace_id,'inputs/seed.txt',1,
        encode(sha256(convert_to(seed_artifact_ref,'UTF8')),'hex'),convert_to(seed_artifact_ref,'UTF8')
 FROM cp_workspace ON CONFLICT(workspace_id,path,revision) DO NOTHING;
+
+-- M14: explicit one-hop, revision- and path-scoped Workspace delegation.
+CREATE TABLE IF NOT EXISTS cp_workspace_delegation (
+    delegation_id text PRIMARY KEY,
+    workspace_id text NOT NULL REFERENCES cp_workspace(workspace_id),
+    tenant_id text NOT NULL,
+    owner_principal_id text NOT NULL,
+    delegate_principal_id text NOT NULL CHECK(delegate_principal_id<>owner_principal_id),
+    grant_key text NOT NULL,
+    snapshot_revision bigint NOT NULL CHECK(snapshot_revision>0),
+    read_path text NOT NULL CHECK(read_path='inputs/seed.txt' OR read_path ~ '^outputs/[A-Za-z0-9_-]{1,64}[.]txt$'),
+    write_path text CHECK(write_path ~ '^outputs/[A-Za-z0-9_-]{1,64}[.]txt$'),
+    ttl_seconds integer NOT NULL CHECK(ttl_seconds BETWEEN 1 AND 600),
+    expires_at timestamptz NOT NULL,
+    revoked_at timestamptz,
+    UNIQUE(workspace_id,grant_key)
+);
+CREATE TABLE IF NOT EXISTS cp_workspace_task_delegation (
+    control_task_id text PRIMARY KEY REFERENCES cp_task(control_task_id),
+    delegation_id text NOT NULL REFERENCES cp_workspace_delegation(delegation_id)
+);
