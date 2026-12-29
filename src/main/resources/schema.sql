@@ -376,7 +376,7 @@ CREATE TABLE IF NOT EXISTS cp_worker_execution_binding (
 );
 CREATE INDEX IF NOT EXISTS cp_worker_binding_registration ON cp_worker_execution_binding(registration_id);
 
--- M10: extend supported runtime/profile and recovery-mode enumerations, preserve M9 rows.
+-- M10: extend supported runtime/profile enumerations, preserve M9 rows. Recovery check includes M12 because schema.sql is rerun on every restart.
 ALTER TABLE cp_worker_registration DROP CONSTRAINT IF EXISTS cp_worker_registration_runtime_kind_check;
 ALTER TABLE cp_worker_registration ADD CONSTRAINT cp_worker_registration_runtime_kind_check
  CHECK(runtime_kind IN ('IN_PROCESS_TOOL','JAVA_SUBPROCESS','AGENTSCOPE_HARNESS','A2A_OUTBOUND'));
@@ -385,9 +385,33 @@ ALTER TABLE cp_worker_execution_binding ADD CONSTRAINT cp_worker_execution_bindi
  CHECK(runtime_profile IN ('read-only-validation@1','graph-local@1','graph-a2a@1'));
 ALTER TABLE cp_worker_execution_binding DROP CONSTRAINT IF EXISTS cp_worker_execution_binding_recovery_mode_check;
 ALTER TABLE cp_worker_execution_binding ADD CONSTRAINT cp_worker_execution_binding_recovery_mode_check
- CHECK(recovery_mode IN ('FRESH','REBUILD_FROM_IMMUTABLE_INPUT','REMOTE_OBSERVE_ONLY'));
+ CHECK(recovery_mode IN ('FRESH','REBUILD_FROM_IMMUTABLE_INPUT','REMOTE_OBSERVE_ONLY','RESUME_COMPATIBLE_CHECKPOINT'));
 
 -- M11: DSH is another approved local graph Runtime, not a new business capability.
 ALTER TABLE cp_worker_registration DROP CONSTRAINT IF EXISTS cp_worker_registration_runtime_kind_check;
 ALTER TABLE cp_worker_registration ADD CONSTRAINT cp_worker_registration_runtime_kind_check
  CHECK(runtime_kind IN ('IN_PROCESS_TOOL','JAVA_SUBPROCESS','AGENTSCOPE_HARNESS','A2A_OUTBOUND','DSH_HARNESS'));
+
+-- M12: one immutable completed-turn native checkpoint per attempt; opaque bytes are fixture-only.
+ALTER TABLE cp_workspace ADD COLUMN IF NOT EXISTS revision bigint NOT NULL DEFAULT 1 CHECK(revision>0);
+ALTER TABLE cp_worker_execution_binding ADD COLUMN IF NOT EXISTS workspace_revision bigint NOT NULL DEFAULT 1 CHECK(workspace_revision>0);
+CREATE TABLE IF NOT EXISTS cp_session_checkpoint (
+    checkpoint_id text PRIMARY KEY,
+    attempt_id text NOT NULL UNIQUE REFERENCES cp_attempt(attempt_id),
+    session_id text NOT NULL REFERENCES cp_runtime_session(session_id),
+    control_task_id text NOT NULL REFERENCES cp_task(control_task_id),
+    workspace_id text NOT NULL REFERENCES cp_workspace(workspace_id),
+    workspace_revision bigint NOT NULL CHECK(workspace_revision>0),
+    lease_epoch bigint NOT NULL CHECK(lease_epoch>0),
+    runtime_kind text NOT NULL,
+    runtime_version text NOT NULL,
+    format text NOT NULL,
+    input_digest text NOT NULL,
+    content_digest text NOT NULL,
+    content bytea NOT NULL CHECK(octet_length(content) BETWEEN 1 AND 65536)
+);
+ALTER TABLE cp_worker_execution_binding ADD COLUMN IF NOT EXISTS resume_checkpoint_id text REFERENCES cp_session_checkpoint(checkpoint_id);
+
+ALTER TABLE cp_worker_execution_binding DROP CONSTRAINT IF EXISTS cp_worker_execution_binding_checkpoint_mode_check;
+ALTER TABLE cp_worker_execution_binding ADD CONSTRAINT cp_worker_execution_binding_checkpoint_mode_check
+ CHECK((recovery_mode='RESUME_COMPATIBLE_CHECKPOINT') = (resume_checkpoint_id IS NOT NULL));

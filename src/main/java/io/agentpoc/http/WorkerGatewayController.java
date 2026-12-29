@@ -4,6 +4,7 @@ import io.agentpoc.domain.Contracts.*;
 import io.agentpoc.domain.Failure;
 import io.agentpoc.identity.FixtureIdentity;
 import io.agentpoc.worker.WorkerGateway;
+import io.agentpoc.worker.CheckpointContract.*;
 import io.agentpoc.worker.WorkerGateway.*;
 import org.springframework.http.ResponseEntity;
 import org.springframework.http.converter.HttpMessageNotReadableException;
@@ -46,6 +47,17 @@ public class WorkerGatewayController {
     public CompletionReceipt complete(@RequestHeader(value="Authorization",required=false) String auth,@PathVariable String registrationId,
                                       @PathVariable String attemptId,@RequestBody Completion request){
         return gateway.complete(worker(auth),registrationId,attemptId,request);
+    }
+    @PostMapping("/registrations/{registrationId}/leases/{attemptId}/checkpoint")
+    public Descriptor checkpoint(@RequestHeader(value="Authorization",required=false) String auth,@PathVariable String registrationId,
+                                 @PathVariable String attemptId,@RequestBody Publish request){
+        return gateway.publishCheckpoint(worker(auth),registrationId,attemptId,request);
+    }
+    @GetMapping("/registrations/{registrationId}/leases/{attemptId}/checkpoint")
+    public ResponseEntity<Payload> restore(@RequestHeader(value="Authorization",required=false) String auth,@PathVariable String registrationId,
+                           @PathVariable String attemptId,@RequestParam long leaseEpoch){
+        return ResponseEntity.ok().cacheControl(org.springframework.http.CacheControl.noStore())
+            .body(gateway.loadCheckpoint(worker(auth),registrationId,attemptId,leaseEpoch));
     }
     @ExceptionHandler(Failure.class)
     public ResponseEntity<ErrorView> failure(Failure e){return ResponseEntity.status(e.status()).body(new ErrorView(e.code(),e.getMessage()));}

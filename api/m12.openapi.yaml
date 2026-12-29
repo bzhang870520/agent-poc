@@ -1,0 +1,1581 @@
+openapi: 3.1.0
+info:
+  title: Agent PoC control plane - M12 fixture
+  version: 0.12.0
+  description: Local synthetic proof of concept. Not production authentication or full v0.1 API.
+servers:
+  - url: http://127.0.0.1:8080
+security:
+  - fixtureBearer: []
+paths:
+  /v1/worker-gateway/registrations:
+    post:
+      summary: Register trusted fixture Worker instance, replay same current registration without renewing it
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/WorkerRegister' }
+      responses:
+        '200':
+          description: Scoped Worker Gateway response
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/WorkerRegistration' }
+        '400': { description: Invalid request or fixture identifier }
+        '401': { description: Missing or invalid Worker token }
+        '403': { description: Principal or profile denied; managed attempt cannot use legacy endpoint }
+        '404': { description: Registration or managed attempt not visible }
+        '409': { description: Stale generation/epoch, sequence gap, claim conflict, live predecessor, or capacity exhausted }
+  /v1/worker-gateway/registrations/{registrationId}:heartbeat:
+    post:
+      summary: Renew only current live registration; exact heartbeat sequence replay does not extend expiry
+      parameters:
+        - { name: registrationId, in: path, required: true, schema: { type: string } }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/WorkerHeartbeat' }
+      responses:
+        '200':
+          description: Scoped Worker Gateway response
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/WorkerRegistration' }
+        '400': { description: Invalid request or fixture identifier }
+        '401': { description: Missing or invalid Worker token }
+        '403': { description: Principal or profile denied; managed attempt cannot use legacy endpoint }
+        '404': { description: Registration or managed attempt not visible }
+        '409': { description: Stale generation/epoch, sequence gap, claim conflict, live predecessor, or capacity exhausted }
+  /v1/worker-gateway/registrations/{registrationId}/leases:acquire:
+    post:
+      summary: Claim a lease for an approved M1, local Graph or remote A2A profile with capacity and idempotent claim key
+      parameters:
+        - { name: registrationId, in: path, required: true, schema: { type: string } }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/WorkerClaim' }
+      responses:
+        '200':
+          description: Scoped Worker Gateway response
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ManagedWorkerLease' }
+        '204': { description: No matching Task available; claim key not consumed }
+        '400': { description: Invalid request or fixture identifier }
+        '401': { description: Missing or invalid Worker token }
+        '403': { description: Principal or profile denied; managed attempt cannot use legacy endpoint }
+        '404': { description: Registration or managed attempt not visible }
+        '409': { description: Stale generation/epoch, sequence gap, claim conflict, live predecessor, or capacity exhausted }
+  /v1/worker-gateway/registrations/{registrationId}/leases:reclaim:
+    post:
+      summary: Explicit successor for expired managed local work, or KNOWN/COMPLETED remote journal observation; retain Session and Workspace
+      parameters:
+        - { name: registrationId, in: path, required: true, schema: { type: string } }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/WorkerReclaim' }
+      responses:
+        '200':
+          description: Scoped Worker Gateway response
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ManagedWorkerLease' }
+        '400': { description: Invalid request or fixture identifier }
+        '401': { description: Missing or invalid Worker token }
+        '403': { description: Principal or profile denied; managed attempt cannot use legacy endpoint }
+        '404': { description: Registration or managed attempt not visible }
+        '409': { description: Stale generation/epoch, sequence gap, claim conflict, live predecessor, or capacity exhausted }
+  /v1/worker-gateway/registrations/{registrationId}/leases/{attemptId}:heartbeat:
+    post:
+      summary: Renew current live execution lease independently of registration heartbeat
+      parameters:
+        - { name: registrationId, in: path, required: true, schema: { type: string } }
+        - { name: attemptId, in: path, required: true, schema: { type: string } }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/WorkerLeaseHeartbeat' }
+      responses:
+        '200':
+          description: Scoped Worker Gateway response
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ManagedLeaseStatus' }
+        '400': { description: Invalid request or fixture identifier }
+        '401': { description: Missing or invalid Worker token }
+        '403': { description: Principal or profile denied; managed attempt cannot use legacy endpoint }
+        '404': { description: Registration or managed attempt not visible }
+        '409': { description: Stale generation/epoch, sequence gap, claim conflict, live predecessor, or capacity exhausted }
+  /v1/worker-gateway/registrations/{registrationId}/leases/{attemptId}:release:
+    post:
+      summary: Expire the owned logical lease without deleting its Session, Workspace or artifacts
+      parameters:
+        - { name: registrationId, in: path, required: true, schema: { type: string } }
+        - { name: attemptId, in: path, required: true, schema: { type: string } }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/WorkerRelease' }
+      responses:
+        '200':
+          description: Scoped Worker Gateway response
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ManagedLeaseStatus' }
+        '400': { description: Invalid request or fixture identifier }
+        '401': { description: Missing or invalid Worker token }
+        '403': { description: Principal or profile denied; managed attempt cannot use legacy endpoint }
+        '404': { description: Registration or managed attempt not visible }
+        '409': { description: Stale generation/epoch, sequence gap, claim conflict, live predecessor, or capacity exhausted }
+  /v1/worker-gateway/registrations/{registrationId}/leases/{attemptId}/events:
+    post:
+      summary: Validate matching Worker registration and attempt lease; exact historical completion replay allowed
+      parameters:
+        - { name: registrationId, in: path, required: true, schema: { type: string } }
+        - { name: attemptId, in: path, required: true, schema: { type: string } }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/Completion' }
+      responses:
+        '200':
+          description: Scoped Worker Gateway response
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/CompletionReceipt' }
+        '400': { description: Invalid request or fixture identifier }
+        '401': { description: Missing or invalid Worker token }
+        '403': { description: Principal or profile denied; managed attempt cannot use legacy endpoint }
+        '404': { description: Registration or managed attempt not visible }
+        '409': { description: Stale generation/epoch, sequence gap, claim conflict, live predecessor, or capacity exhausted }
+  /v1/worker-gateway/registrations/{registrationId}/leases/{attemptId}/checkpoint:
+    post:
+      summary: Commit one opaque completed-turn native checkpoint for the live read-only AgentScope graph attempt
+      parameters:
+        - { name: registrationId, in: path, required: true, schema: { type: string } }
+        - { name: attemptId, in: path, required: true, schema: { type: string } }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/CheckpointPublish' }
+      responses:
+        '200':
+          description: Immutable descriptor; exact live-attempt retry returns the same descriptor
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/CheckpointDescriptor' }
+        '400': { description: Invalid format, Base64, size, epoch or digest }
+        '401': { description: Missing or invalid Worker token }
+        '403': { description: Worker runtime or capability not allowed }
+        '404': { description: Registration or attempt not visible }
+        '409': { description: Expired lease, changed Workspace revision or conflicting checkpoint }
+    get:
+      summary: Load only the selected compatible checkpoint under the current replacement lease
+      parameters:
+        - { name: registrationId, in: path, required: true, schema: { type: string } }
+        - { name: attemptId, in: path, required: true, schema: { type: string } }
+        - { name: leaseEpoch, in: query, required: true, schema: { type: integer, minimum: 1 } }
+      responses:
+        '200':
+          description: Exact native bytes and provenance (Cache-Control no-store)
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/CheckpointPayload' }
+        '401': { description: Missing or invalid Worker token }
+        '403': { description: Worker or capability not allowed }
+        '404': { description: Registration or attempt not visible }
+        '409': { description: No compatible selection, expired lease, changed inputs or state digest mismatch }
+  /.well-known/agent-card.json:
+    get:
+      security: []
+      summary: Discover the loopback organization fixture and supported A2A 1.0 interface
+      responses:
+        '200':
+          description: AgentCard
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/InboundAgentCard' }
+  /message:send:
+    post:
+      summary: Admit one durable message and return Task; default blocks until terminal or timeout
+      parameters:
+        - { name: A2A-Version, in: header, schema: { type: string, const: "1.0" }, description: Required unless equivalent query parameter is supplied }
+        - { name: A2A-Version, in: query, schema: { type: string, const: "1.0" } }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/InboundSend' }
+          application/a2a+json:
+            schema: { $ref: '#/components/schemas/InboundSend' }
+      responses:
+        '200':
+          description: Current task projection
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/InboundTaskEnvelope' }
+        '400':
+          description: Unsupported version, message conflict, invalid input or unsupported operation
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/A2AError' }
+        '401':
+          description: Unauthenticated
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/A2AError' }
+        '403':
+          description: Principal or admission denied
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/A2AError' }
+        '404':
+          description: Task not found or not visible
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/A2AError' }
+        '504':
+          description: Blocking wait timed out; task continues
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/A2AError' }
+  /message:stream:
+    post:
+      summary: Admit or replay message; first frame is current Task, then ordered updates
+      parameters:
+        - { name: A2A-Version, in: header, schema: { type: string, const: "1.0" }, description: Required unless equivalent query parameter is supplied }
+        - { name: A2A-Version, in: query, schema: { type: string, const: "1.0" } }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/InboundSend' }
+          application/a2a+json:
+            schema: { $ref: '#/components/schemas/InboundSend' }
+      responses:
+        '200':
+          description: SSE data lines contain one StreamResponse object; first task, later statusUpdate/artifactUpdate. No standard cursor.
+          content:
+            text/event-stream:
+              schema: { type: string }
+        '400':
+          description: Unsupported version, message conflict, invalid input or unsupported operation
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/A2AError' }
+        '401':
+          description: Unauthenticated
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/A2AError' }
+        '403':
+          description: Principal or admission denied
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/A2AError' }
+        '404':
+          description: Task not found or not visible
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/A2AError' }
+        '503':
+          description: Fixture stream capacity reached
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/A2AError' }
+  /tasks/{taskId}:
+    get:
+      summary: Get current authorized A2A Task projection; not a native control task ID
+      parameters:
+        - { name: A2A-Version, in: header, schema: { type: string, const: "1.0" }, description: Required unless equivalent query parameter is supplied }
+        - { name: A2A-Version, in: query, schema: { type: string, const: "1.0" } }
+        - { name: taskId, in: path, required: true, schema: { type: string }, description: Protocol Task ID }
+        - { name: historyLength, in: query, schema: { type: integer, minimum: 0 }, description: At most one normalized input message }
+      responses:
+        '200':
+          description: Current task projection
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/InboundTask' }
+        '400':
+          description: Unsupported version, message conflict, invalid input or unsupported operation
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/A2AError' }
+        '401':
+          description: Unauthenticated
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/A2AError' }
+        '403':
+          description: Principal or admission denied
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/A2AError' }
+        '404':
+          description: Task not found or not visible
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/A2AError' }
+  /tasks/{taskId}:subscribe:
+    post:
+      summary: Subscribe to nonterminal Task; snapshot then ordered events strictly after internal revision
+      parameters:
+        - { name: A2A-Version, in: header, schema: { type: string, const: "1.0" }, description: Required unless equivalent query parameter is supplied }
+        - { name: A2A-Version, in: query, schema: { type: string, const: "1.0" } }
+        - { name: taskId, in: path, required: true, schema: { type: string }, description: Protocol Task ID }
+      responses:
+        '200':
+          description: SSE data lines contain one StreamResponse object; first task, later statusUpdate/artifactUpdate. No standard cursor.
+          content:
+            text/event-stream:
+              schema: { type: string }
+        '400':
+          description: Unsupported version, message conflict, invalid input or unsupported operation
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/A2AError' }
+        '401':
+          description: Unauthenticated
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/A2AError' }
+        '403':
+          description: Principal or admission denied
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/A2AError' }
+        '404':
+          description: Task not found or not visible
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/A2AError' }
+        '503':
+          description: Fixture stream capacity reached
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/A2AError' }
+  /tasks/{taskId}:cancel:
+    post:
+      summary: Cancellation intentionally unsupported by this PoC
+      parameters:
+        - { name: A2A-Version, in: header, schema: { type: string, const: "1.0" }, description: Required unless equivalent query parameter is supplied }
+        - { name: A2A-Version, in: query, schema: { type: string, const: "1.0" } }
+        - { name: taskId, in: path, required: true, schema: { type: string }, description: Protocol Task ID }
+      responses:
+        '400':
+          description: Unsupported version, message conflict, invalid input or unsupported operation
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/A2AError' }
+        '401':
+          description: Unauthenticated
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/A2AError' }
+        '403':
+          description: Principal or admission denied
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/A2AError' }
+        '404':
+          description: Task not found or not visible
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/A2AError' }
+  /v1/agent-messages/inbox:
+    get:
+      summary: Read authorized durable A2A result deliveries independently of streams
+      parameters:
+        - { name: unacknowledgedOnly, in: query, schema: { type: boolean, default: true } }
+      responses:
+        '200':
+          description: Stable logical deliveries
+          content:
+            application/json:
+              schema:
+                type: array
+                items: { $ref: '#/components/schemas/AgentMessageDelivery' }
+        '403': { description: Wrong principal or admission denied }
+  /v1/agent-messages/inbox/{deliveryId}:ack:
+    post:
+      summary: Acknowledge one result delivery idempotently; does not modify Task
+      parameters:
+        - { name: deliveryId, in: path, required: true, schema: { type: string } }
+      responses:
+        '200':
+          description: Acknowledged delivery
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/AgentMessageDelivery' }
+        '403': { description: Wrong principal or admission denied }
+        '404': { description: Delivery not visible }
+  /v1/executions/{attemptId}/a2a:
+    get:
+      summary: Inspect existing outbound journal; never issues send permission
+      parameters:
+        - { name: X-Worker-Registration, in: header, schema: { type: string }, description: Required for managed graph-a2a attempts; forbidden for legacy attempts }
+        - { name: attemptId, in: path, required: true, schema: { type: string } }
+        - { name: leaseEpoch, in: query, required: true, schema: { type: integer, minimum: 1 } }
+      responses:
+        '200':
+          description: Scoped fixture worker result
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/A2ADispatch' }
+        '400': { description: Invalid fixture binding or observation }
+        '401': { description: Missing or invalid worker token }
+        '403': { description: Wrong principal type or capability policy denied }
+        '404': { description: Attempt or journal not visible }
+        '409': { description: Stale lease/revision, immutable binding conflict, or unresolved outcome }
+  /v1/executions/{attemptId}/a2a:begin:
+    post:
+      summary: Commit one send permit before network I/O; all replays return sendAllowed=false
+      parameters:
+        - { name: X-Worker-Registration, in: header, schema: { type: string }, description: Required for managed graph-a2a attempts; forbidden for legacy attempts }
+        - { name: attemptId, in: path, required: true, schema: { type: string } }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/A2ABegin' }
+      responses:
+        '200':
+          description: Scoped fixture worker result
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/A2ADispatch' }
+        '400': { description: Invalid fixture binding or observation }
+        '401': { description: Missing or invalid worker token }
+        '403': { description: Wrong principal type or capability policy denied }
+        '404': { description: Attempt or journal not visible }
+        '409': { description: Stale lease/revision, immutable binding conflict, or unresolved outcome }
+  /v1/executions/{attemptId}/a2a:observe:
+    post:
+      summary: Persist SEND or same-identity GET observation under journal revision CAS
+      parameters:
+        - { name: X-Worker-Registration, in: header, schema: { type: string }, description: Required for managed graph-a2a attempts; forbidden for legacy attempts }
+        - { name: attemptId, in: path, required: true, schema: { type: string } }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/A2AObserve' }
+      responses:
+        '200':
+          description: Scoped fixture worker result
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/A2ADispatch' }
+        '400': { description: Invalid fixture binding or observation }
+        '401': { description: Missing or invalid worker token }
+        '403': { description: Wrong principal type or capability policy denied }
+        '404': { description: Attempt or journal not visible }
+        '409': { description: Stale lease/revision, immutable binding conflict, or unresolved outcome }
+  /v1/executions/{attemptId}/a2a:recover:
+    post:
+      summary: Legacy-only recovery of known remote Task; managed remote attempts must reclaim through registered Worker Gateway
+      parameters:
+        - { name: attemptId, in: path, required: true, schema: { type: string } }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/A2ARecover' }
+      responses:
+        '200':
+          description: Scoped fixture worker result
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Lease' }
+        '400': { description: Invalid fixture binding or observation }
+        '401': { description: Missing or invalid worker token }
+        '403': { description: Wrong principal type or capability policy denied }
+        '404': { description: Attempt or journal not visible }
+        '409': { description: Stale lease/revision, immutable binding conflict, or unresolved outcome }
+  /v1/task-graphs/{graphId}:propose-replan:
+    post:
+      summary: Propose remaining graph from current verified completed artifacts and catalog; no task or dispatch changes
+      parameters:
+        - { name: graphId, in: path, required: true, schema: { type: string } }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/ProposeReplan' }
+      responses:
+        '201':
+          description: Scoped immutable bounded GOAP proposal, not execution authority
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ReplanView' }
+        '400': { description: Invalid request }
+        '403': { description: Admission policy denied }
+        '404': { description: Graph or evidence not visible }
+        '409': { description: Stale structural revision, terminal root, or unsupported fixed M2 graph }
+  /v1/task-graphs/{graphId}:apply-replan:
+    post:
+      summary: Independently validate remaining proposal and atomically patch a quiescent graph
+      parameters:
+        - { name: graphId, in: path, required: true, schema: { type: string } }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/ApplyReplan' }
+      responses:
+        '201':
+          description: Graph revision advanced; same Root Task; only undispatched nodes superseded
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/GraphAdmission' }
+        '200':
+          description: Same consumed proposal/revision/key replay returns current graph
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/GraphAdmission' }
+        '400': { description: Invalid request }
+        '403': { description: Admission denied }
+        '404': { description: Proposal, graph or evidence not visible }
+        '409': { description: Wrong graph or revision, stale evidence/catalog, key conflict, in-flight work or concurrent Worker transition }
+        '422': { description: Invalid or non-executable proposal }
+  /v1/plans:propose:
+    post:
+      summary: Persist a bounded GOAP proposal from a registered goal and verified fixture evidence; no Task or dispatch
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/ProposePlan' }
+      responses:
+        '201':
+          description: New immutable proposal, including non-executable outcomes
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/PlanView' }
+        '400': { description: Invalid seed or evidence list }
+        '403': { description: Admission policy denied }
+        '404': { description: Evidence missing or not visible }
+        '409': { description: Evidence contract mismatch }
+        '422': { description: Unknown registered goal or requested planner adapter unavailable }
+        '429': { description: Fixture model call limit reached }
+        '502': { description: Model API error, malformed, incomplete or refused response }
+        '503': { description: Live model not explicitly configured }
+  /v1/plans/{planId}:
+    get:
+      parameters:
+        - { name: planId, in: path, required: true, schema: { type: string } }
+      responses:
+        '200':
+          description: Immutable proposal and original condition snapshot
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/PlanView' }
+        '404': { description: Not visible }
+  /v1/task-graphs:admit-plan:
+    post:
+      summary: Independently validate proposal against current catalog and evidence then admit a generated graph
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/AdmitPlan' }
+      responses:
+        '201':
+          description: Root task and ready nodes persisted with exact plan lineage
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/GraphAdmission' }
+        '200':
+          description: Identical admission replay returns existing graph, not new authority
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/GraphAdmission' }
+        '400': { description: Invalid plan ID or submission key }
+        '403': { description: Admission policy denied }
+        '404': { description: Proposal or evidence not visible }
+        '409': { description: Catalog, evidence, submission key or accepted-plan binding changed }
+        '422': { description: Invalid or non-executable proposal }
+
+  /v1/delegations:
+    post:
+      summary: Issue an exact-scope fixture delegation under the authority source or an existing parent
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/IssueDelegation' }
+      responses:
+        '201':
+          description: Delegation persisted
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Delegation' }
+        '400': { description: Invalid scope or validity }
+        '401': { description: Unauthenticated }
+        '403': { description: Authority or narrowing constraint rejected }
+  /v1/delegations/{id}:revoke:
+    post:
+      summary: Revoke as issuer or represented source, increment permission epoch once
+      parameters:
+        - { name: id, in: path, required: true, schema: { type: string } }
+      responses:
+        '200':
+          description: Current revoked delegation
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Delegation' }
+        '403': { description: Not authorized }
+  /v1/governed-tasks:
+    post:
+      summary: Admit a single synthetic approved write as ON_BEHALF_OF
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/GovernedSubmit' }
+      responses:
+        '201':
+          description: Task and approval request persisted, waiting for approval
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/GovernedAdmission' }
+        '200':
+          description: Existing current task for identical submission
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/GovernedAdmission' }
+        '400': { description: Invalid intent }
+        '403': { description: No current delegation }
+        '409': { description: Conflicting submission key }
+  /v1/governed-tasks/{taskId}:
+    get:
+      parameters:
+        - { name: taskId, in: path, required: true, schema: { type: string } }
+      responses:
+        '200':
+          description: Current action owned by caller
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ActionView' }
+        '404': { description: Not visible }
+  /v1/approvals/{approvalId}:
+    get:
+      parameters:
+        - { name: approvalId, in: path, required: true, schema: { type: string } }
+      responses:
+        '200':
+          description: Exact payload, target version, actor and approval basis for designated human
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ActionView' }
+        '404': { description: Not visible }
+  /v1/approvals/{approvalId}:decide:
+    post:
+      summary: Designated human approves or denies the immutable exact payload hash
+      parameters:
+        - { name: approvalId, in: path, required: true, schema: { type: string } }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/ApprovalDecision' }
+      responses:
+        '200':
+          description: Decision recorded (identical decision replay returns current action)
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ActionView' }
+        '403': { description: Unauthorized decision owner or invalid current delegation }
+        '409': { description: Changed hash, conflict or expiry }
+  /v1/governed-executions/{attemptId}:apply:
+    post:
+      summary: Recheck authority, approval, lease, then invoke guarded synthetic target
+      parameters:
+        - { name: attemptId, in: path, required: true, schema: { type: string } }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/GovernedApply' }
+      responses:
+        '200':
+          description: Verified target receipt, terminal controlled task
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ActionView' }
+        '202':
+          description: Unknown target outcome, reconcile (do not resend)
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ActionView' }
+        '403': { description: Revoked or expired authority, approval mismatch }
+        '404': { description: Attempt not visible }
+        '409': { description: Stale lease, action not dispatchable, or target version conflict }
+  /v1/governed-tasks/{taskId}:reconcile:
+    post:
+      summary: Observe target receipt; fence and requeue only if no-effect proof and current authority
+      parameters:
+        - { name: taskId, in: path, required: true, schema: { type: string } }
+      responses:
+        '200':
+          description: Confirmed, safely requeued, or no-effect rejected
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ActionView' }
+        '404': { description: Not visible }
+        '409': { description: No dispatch to reconcile or still in flight }
+  /v1/governed-tasks/{taskId}:rebind:
+    post:
+      summary: Explicitly expire undispatched attempt and release same approved action for another worker
+      parameters:
+        - { name: taskId, in: path, required: true, schema: { type: string } }
+      responses:
+        '200':
+          description: Same Task and Action ready for new lease
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ActionView' }
+        '403': { description: Current authority or approval no longer valid }
+        '404': { description: Not visible }
+        '409': { description: Current lease live, outcome unknown, or terminal action }
+  /v1/task-graphs:
+    post:
+      summary: Admit the fixed synthetic diamond graph or recover its existing submission
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/CreateGraph' }
+      responses:
+        '201':
+          description: Root and initial node durably admitted
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/GraphAdmission' }
+        '200':
+          description: Current graph projection for identical submission
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/GraphAdmission' }
+        '400': { description: Invalid input or reserved submission key }
+        '401': { description: Unauthenticated }
+        '403': { description: Admission denied }
+        '409': { description: Key reused with a different intent }
+  /v1/task-graphs/{graphId}:
+    get:
+      parameters:
+        - name: graphId
+          in: path
+          required: true
+          schema: { type: string }
+      responses:
+        '200':
+          description: Current root and node projections; only graph structure is revision 1
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/GraphView' }
+        '404': { description: Not found or not visible }
+  /v1/tasks:
+    post:
+      summary: Admit one synthetic task or recover an existing submission
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/CreateTask' }
+      responses:
+        '201':
+          description: Durably accepted
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Admission' }
+        '200':
+          description: Same submission key and intent
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Admission' }
+        '400': { description: Malformed input }
+        '401': { description: Unauthenticated }
+        '403': { description: Admission denied }
+        '409': { description: Key reused with different intent }
+        '422': { description: No compatible capability }
+  /v1/tasks/{taskId}:
+    get:
+      parameters:
+        - name: taskId
+          in: path
+          required: true
+          schema: { type: string }
+      responses:
+        '200':
+          description: Authorized current task
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Task' }
+        '404': { description: Task not found or not visible }
+  /v1/worker-leases:acquire:
+    post:
+      summary: Legacy fixture worker claims one queued task for its specialized profile; M1 and graph-v1 require the registered Worker Gateway by default
+      parameters:
+        - name: profile
+          in: query
+          description: Fixture binding selector; not a grant of authority
+          schema: { type: string, enum: [m1, graph-v1, governed-v1], default: m1 }
+      responses:
+        '200':
+          description: Lease and attempt created
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Lease' }
+        '204': { description: Nothing claimable for this profile }
+        '400': { description: Unknown profile }
+        '403': { description: Not an authorized worker }
+  /v1/executions/{attemptId}/events:
+    post:
+      summary: Submit legacy fixture completion; managed attempts must use Worker Gateway event intake
+      parameters:
+        - name: attemptId
+          in: path
+          required: true
+          schema: { type: string }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/Completion' }
+      responses:
+        '200':
+          description: Recorded or replayed completion
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/CompletionReceipt' }
+        '400': { description: Invalid fixture completion or output }
+        '404': { description: Attempt not visible }
+        '409': { description: Stale lease or inconsistent event }
+  /v1/artifacts/{artifactId}:
+    get:
+      parameters:
+        - name: artifactId
+          in: path
+          required: true
+          schema: { type: string }
+      responses:
+        '200':
+          description: Versioned synthetic result
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Artifact' }
+        '404': { description: Artifact not visible }
+  /v1/inbox:
+    get:
+      responses:
+        '200':
+          description: Authorized result envelopes, including independent delivery acknowledgment
+          content:
+            application/json:
+              schema:
+                type: array
+                items: { $ref: '#/components/schemas/InboxResult' }
+  /v1/inbox/{deliveryId}:ack:
+    post:
+      parameters:
+        - name: deliveryId
+          in: path
+          required: true
+          schema: { type: string }
+      responses:
+        '200':
+          description: Idempotently acknowledged result
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/InboxResult' }
+        '404': { description: Delivery not visible }
+components:
+  securitySchemes:
+    fixtureBearer: { type: http, scheme: bearer, description: Local synthetic fixture token only }
+  schemas:
+    CreateTask:
+      type: object
+      required: [requestedCapabilityId, capabilityVersion, inputArtifactRef, submissionKey]
+      properties:
+        requestedCapabilityId: { type: string, minLength: 1, maxLength: 128 }
+        capabilityVersion: { type: string, minLength: 1, maxLength: 128 }
+        inputArtifactRef: { type: string, example: 'artifact://input-01@v1' }
+        submissionKey: { type: string, minLength: 1, maxLength: 128 }
+    Task:
+      type: object
+      required: [controlTaskId, status, revision, capabilityId, capabilityVersion, inputArtifactRef, resolutionEvidenceId]
+      properties:
+        controlTaskId: { type: string }
+        status: { type: string, enum: [ACCEPTED, RUNNING, WAITING_APPROVAL, RECONCILING, FAILED, COMPLETED, CANCELED] }
+        revision: { type: integer, format: int64 }
+        capabilityId: { type: string }
+        capabilityVersion: { type: string }
+        inputArtifactRef: { type: string }
+        resolutionEvidenceId: { type: string }
+        artifactId: { type: [string, 'null'] }
+    Admission:
+      type: object
+      required: [task, replayed]
+      properties:
+        task: { $ref: '#/components/schemas/Task' }
+        replayed: { type: boolean }
+    Lease:
+      type: object
+      required: [attemptId, controlTaskId, workerId, leaseEpoch, expiresAt, capabilityId, capabilityVersion, inputArtifactRef]
+      properties:
+        attemptId: { type: string }
+        controlTaskId: { type: string }
+        workerId: { type: string }
+        leaseEpoch: { type: integer, format: int64 }
+        expiresAt: { type: string, format: date-time }
+        capabilityId: { type: string }
+        capabilityVersion: { type: string }
+        inputArtifactRef: { type: string }
+        graphWork:
+          oneOf:
+            - $ref: '#/components/schemas/GraphWork'
+            - type: 'null'
+    Completion:
+      type: object
+      required: [eventId, leaseEpoch, producerSequence, result]
+      properties:
+        eventId: { type: string, minLength: 1, maxLength: 128 }
+        leaseEpoch: { type: integer, minimum: 1 }
+        producerSequence: { type: integer, const: 1 }
+        result: { type: string, maxLength: 512 }
+        a2aReceipt:
+          description: Required for graph remote nodes; forbidden for local nodes and M1 tasks
+          oneOf:
+            - $ref: '#/components/schemas/A2AReceipt'
+            - type: 'null'
+
+    CompletionReceipt:
+      type: object
+      required: [controlTaskId, attemptId, taskRevision, replayed]
+      properties:
+        controlTaskId: { type: string }
+        attemptId: { type: string }
+        taskRevision: { type: integer, format: int64 }
+        replayed: { type: boolean }
+    Artifact:
+      type: object
+      required: [artifactId, version, contents]
+      properties:
+        artifactId: { type: string }
+        version: { type: integer }
+        contents: { type: string }
+    InboxResult:
+      type: object
+      required: [deliveryId, controlTaskId, artifactId, acknowledged]
+      properties:
+        deliveryId: { type: string }
+        controlTaskId: { type: string }
+        artifactId: { type: string }
+        acknowledged: { type: boolean }
+    CreateGraph:
+      type: object
+      required: [submissionKey, inputArtifactRef]
+      properties:
+        submissionKey: { type: string, minLength: 1, maxLength: 128, pattern: '^(?!internal:)[A-Za-z0-9._:-]+$' }
+        inputArtifactRef: { type: string, pattern: '^artifact://[A-Za-z0-9_-]{1,80}@v[1-9][0-9]{0,8}$' }
+    GraphAdmission:
+      type: object
+      required: [graph, replayed]
+      properties:
+        graph: { $ref: '#/components/schemas/GraphView' }
+        replayed: { type: boolean }
+    GraphView:
+      type: object
+      required: [graphId, rootTaskId, graphRevision, status, nodes, edges]
+      properties:
+        graphId: { type: string }
+        rootTaskId: { type: string }
+        graphRevision: { type: integer, format: int64, minimum: 1 }
+        planId: { type: [string, 'null'] }
+        terminalNodeId: { type: string }
+        status: { type: string, enum: [RUNNING, COMPLETED] }
+        nodes:
+          type: array
+          items: { $ref: '#/components/schemas/GraphNodeView' }
+        retiredNodes:
+          type: array
+          description: Superseded candidates; historical Task ID retained if previously dispatched but never leased
+          items: { $ref: '#/components/schemas/GraphNodeView' }
+        history:
+          type: array
+          items: { $ref: '#/components/schemas/GraphRevisionView' }
+        edges:
+          type: array
+          items:
+            type: object
+            required: [sourceNodeId, targetNodeId, inputName]
+            properties:
+              sourceNodeId: { type: string }
+              targetNodeId: { type: string }
+              inputName: { type: string }
+    GraphWork:
+      type: object
+      required: [graphId, nodeId, inputs]
+      properties:
+        graphId: { type: string }
+        nodeId: { type: string }
+        inputs:
+          type: array
+          items:
+            type: object
+            required: [name, artifactId, version, contents]
+            properties:
+              name: { type: string }
+              artifactId: { type: string }
+              version: { type: integer, minimum: 1 }
+              contents: { type: string }
+    A2AReceipt:
+      type: object
+      required: [remoteAgentId, endpoint, skillId, cardDigest, messageId, responseKind]
+      properties:
+        remoteAgentId: { type: string }
+        endpoint: { type: string, format: uri }
+        skillId: { type: string }
+        cardDigest: { type: string, pattern: '^[a-f0-9]{64}$' }
+        messageId: { type: string }
+        remoteTaskId: { type: [string, 'null'] }
+        remoteContextId: { type: [string, 'null'] }
+        responseKind: { type: string, enum: [TASK, MESSAGE] }
+      description: Fixture worker report, not independent remote attestation; TASK requires remoteTaskId and remoteContextId.
+
+    IssueDelegation:
+      type: object
+      required: [delegateId, targetRef, actionType, validUntil, canRedelegate]
+      properties:
+        delegateId: { type: string, enum: [agent-01, agent-02] }
+        parentDelegationId: { type: [string, 'null'] }
+        targetRef: { type: string, const: fixture-record }
+        actionType: { type: string, const: UPDATE }
+        validUntil: { type: string, format: date-time }
+        canRedelegate: { type: boolean }
+    Delegation:
+      allOf:
+        - $ref: '#/components/schemas/IssueDelegation'
+        - type: object
+          required: [delegationId, issuerId, revoked]
+          properties:
+            delegationId: { type: string }
+            issuerId: { type: string }
+            revoked: { type: boolean }
+    GovernedSubmit:
+      type: object
+      required: [submissionKey, executionMode, delegationId, targetRef, expectedVersion, payload]
+      properties:
+        submissionKey: { type: string, minLength: 1, maxLength: 128, pattern: '^(?!internal:)[A-Za-z0-9._:-]+$' }
+        executionMode: { type: string, const: ON_BEHALF_OF }
+        delegationId: { type: string }
+        targetRef: { type: string, const: fixture-record }
+        expectedVersion: { type: integer, format: int64, minimum: 1 }
+        payload: { type: string, minLength: 1, maxLength: 128, pattern: '^[A-Za-z0-9 ._-]+$' }
+    GovernedAdmission:
+      type: object
+      required: [action, replayed]
+      properties:
+        action: { $ref: '#/components/schemas/ActionView' }
+        replayed: { type: boolean }
+    ApprovalDecision:
+      type: object
+      required: [decision, payloadHash]
+      properties:
+        decision: { type: string, enum: [APPROVED, DENIED] }
+        payloadHash: { type: string, pattern: '^[a-f0-9]{64}$' }
+    GovernedApply:
+      type: object
+      required: [leaseEpoch]
+      properties:
+        leaseEpoch: { type: integer, format: int64, minimum: 1 }
+        simulateLostReceipt:
+          type: [boolean, 'null']
+          default: false
+          description: Fixture-only injection after target commit; mutually exclusive with simulateLostBeforeTarget
+        simulateLostBeforeTarget:
+          type: [boolean, 'null']
+          default: false
+          description: Fixture-only injection after dispatch record but before target transaction
+    ActionView:
+      type: object
+      required: [taskId, actionId, approvalId, taskStatus, actionStatus, approvalDecision, taskRevision, targetRef, expectedVersion, payloadHash, representedSubject, payload, actorId, executionMode, policyVersion, approvalExpiresAt]
+      properties:
+        taskId: { type: string }
+        actionId: { type: string }
+        approvalId: { type: string }
+        taskStatus: { type: string, enum: [WAITING_APPROVAL, ACCEPTED, RUNNING, RECONCILING, FAILED, COMPLETED] }
+        actionStatus: { type: string, enum: [WAITING_APPROVAL, AUTHORIZED, DISPATCHED, OUTCOME_UNKNOWN, CONFIRMED, REJECTED] }
+        approvalDecision: { type: string, enum: [PENDING, APPROVED, DENIED] }
+        taskRevision: { type: integer, format: int64 }
+        targetRef: { type: string }
+        expectedVersion: { type: integer, format: int64 }
+        payloadHash: { type: string }
+        representedSubject: { type: string }
+        targetReceiptId: { type: [string, 'null'] }
+        targetVersion: { type: [integer, 'null'], format: int64 }
+        payload: { type: string }
+        actorId: { type: string }
+        executionMode: { type: string, const: ON_BEHALF_OF }
+        policyVersion: { type: string }
+        approvedPermissionEpoch: { type: [integer, 'null'], format: int64 }
+        approvalExpiresAt: { type: string, format: date-time }
+
+    ProposePlan:
+      type: object
+      required: [goalId, inputArtifactRef]
+      properties:
+        goalId: { type: string, enum: [goal.combined, goal.analysis, goal.validation, goal.prepared] }
+        plannerKind:
+          type: string
+          enum: [BOUNDED_GOAP, EMBABEL_GOAP, OPENAI_DIRECT]
+          default: BOUNDED_GOAP
+          description: Embabel requires optional Maven profile; OpenAI requires explicit opt-in and test credential
+        inputArtifactRef: { type: string, pattern: '^artifact://[A-Za-z0-9_-]{1,80}@v[1-9][0-9]{0,8}$' }
+        evidenceRefs:
+          type: array
+          maxItems: 4
+          items: { $ref: '#/components/schemas/PlanEvidenceRef' }
+    PlanEvidenceRef:
+      type: object
+      required: [artifactId, version]
+      properties:
+        artifactId: { type: string }
+        version: { type: integer, minimum: 1 }
+    AdmitPlan:
+      type: object
+      required: [planId, submissionKey]
+      properties:
+        planId: { type: string, minLength: 1, maxLength: 128 }
+        submissionKey: { type: string, minLength: 1, maxLength: 128, pattern: '^(?!internal:)[A-Za-z0-9._:-]+$' }
+    GoalSpec:
+      type: object
+      required: [goalId, version, desiredPredicates]
+      properties:
+        goalId: { type: string }
+        version: { type: string }
+        desiredPredicates:
+          type: array
+          items: { type: string }
+    ContextSnapshot:
+      type: object
+      required: [snapshotId, revision, facts]
+      properties:
+        snapshotId: { type: string }
+        revision: { type: integer, format: int64, const: 1 }
+        facts:
+          type: object
+          additionalProperties: { type: string, enum: [TRUE, FALSE, UNKNOWN] }
+    PlanEvidence:
+      allOf:
+        - $ref: '#/components/schemas/PlanEvidenceRef'
+        - type: object
+          required: [predicate, taskId, contentHash]
+          properties:
+            predicate: { type: string }
+            taskId: { type: string }
+            contentHash: { type: string, pattern: '^[a-f0-9]{64}$' }
+    EvidenceSet:
+      type: object
+      required: [evidence]
+      properties:
+        evidence:
+          type: array
+          items: { $ref: '#/components/schemas/PlanEvidence' }
+    ActionSpec:
+      type: object
+      required: [actionId, version, capabilityId, capabilityVersion, preconditions, expectedEffects, cost]
+      properties:
+        actionId: { type: string }
+        version: { type: string }
+        capabilityId: { type: string }
+        capabilityVersion: { type: string }
+        preconditions:
+          type: array
+          items: { type: string }
+        expectedEffects:
+          type: array
+          items: { type: string }
+        cost: { type: integer, minimum: 1 }
+    PlanProposal:
+      type: object
+      required: [goalId, goalVersion, snapshotId, snapshotRevision, outcome, proposedSteps, totalCost, expandedStates]
+      properties:
+        goalId: { type: string }
+        goalVersion: { type: string }
+        snapshotId: { type: string }
+        snapshotRevision: { type: integer, format: int64 }
+        outcome: { type: string, enum: [FOUND, ALREADY_SATISFIED, UNREACHABLE, SEARCH_LIMIT, NO_PLAN] }
+        proposedSteps:
+          type: array
+          items: { $ref: '#/components/schemas/ActionSpec' }
+        totalCost: { type: integer, minimum: 0 }
+        expandedStates: { type: [integer, 'null'], minimum: 0 }
+    PlanView:
+      type: object
+      required: [planId, inputArtifactRef, goal, snapshot, evidence, catalogRevisionDigest, proposal, plannerKind]
+      properties:
+        planId: { type: string }
+        inputArtifactRef: { type: string }
+        goal: { $ref: '#/components/schemas/GoalSpec' }
+        snapshot: { $ref: '#/components/schemas/ContextSnapshot' }
+        evidence: { $ref: '#/components/schemas/EvidenceSet' }
+        catalogRevisionDigest: { type: string, pattern: '^[a-f0-9]{64}$' }
+        proposal: { $ref: '#/components/schemas/PlanProposal' }
+        plannerKind: { type: string, enum: [BOUNDED_GOAP, EMBABEL_GOAP, OPENAI_DIRECT] }
+        metrics:
+          oneOf:
+            - $ref: '#/components/schemas/PlannerMetrics'
+            - type: 'null'
+    PlannerMetrics:
+      type: object
+      required: [durationMicros, modelCalls]
+      properties:
+        durationMicros: { type: integer, format: int64, minimum: 0, description: Adapter elapsed time only (includes model network call for OPENAI_DIRECT) }
+        modelCalls: { type: integer, minimum: 0 }
+        inputTokens: { type: [integer, 'null'], minimum: 0 }
+        outputTokens: { type: [integer, 'null'], minimum: 0 }
+        model: { type: [string, 'null'], description: API-reported model, null if unavailable }
+        requestedReasoningEffort: { type: [string, 'null'] }
+        reportedReasoningEffort: { type: [string, 'null'] }
+
+    ProposeReplan:
+      type: object
+      required: [expectedGraphRevision]
+      properties:
+        expectedGraphRevision: { type: integer, format: int64, minimum: 1 }
+    ApplyReplan:
+      type: object
+      required: [planId, expectedGraphRevision, patchKey]
+      properties:
+        planId: { type: string, minLength: 1, maxLength: 128 }
+        expectedGraphRevision: { type: integer, format: int64, minimum: 1 }
+        patchKey: { type: string, minLength: 1, maxLength: 128, pattern: '^(?!internal:)[A-Za-z0-9._:-]+$' }
+    ReplanView:
+      type: object
+      required: [graphId, expectedGraphRevision, plan]
+      properties:
+        graphId: { type: string }
+        expectedGraphRevision: { type: integer, format: int64, minimum: 1 }
+        plan: { $ref: '#/components/schemas/PlanView' }
+    GraphNodeView:
+      type: object
+      required: [nodeId, capabilityId, status, introducedRevision]
+      properties:
+        nodeId: { type: string }
+        capabilityId: { type: string }
+        controlTaskId: { type: [string, 'null'] }
+        status: { type: string, enum: [WAITING, ACCEPTED, RUNNING, COMPLETED, SUPERSEDED] }
+        artifactId: { type: [string, 'null'] }
+        actionId: { type: [string, 'null'] }
+        actionVersion: { type: [string, 'null'] }
+        catalogRevision: { type: [integer, 'null'], format: int64 }
+        blockedReason: { type: [string, 'null'], enum: [CAPABILITY_DISABLED, CAPABILITY_REVISION_CHANGED, null] }
+        introducedRevision: { type: integer, format: int64, minimum: 1 }
+        retiredRevision: { type: [integer, 'null'], format: int64 }
+    GraphRevisionView:
+      type: object
+      required: [graphRevision, planId, terminalNodeId]
+      properties:
+        graphRevision: { type: integer, format: int64, minimum: 1 }
+        planId: { type: string }
+        terminalNodeId: { type: string }
+        priorRevision: { type: [integer, 'null'], format: int64 }
+        patchKey: { type: [string, 'null'] }
+    A2ABegin:
+      type: object
+      required: [leaseEpoch, peerId, endpoint, skillId, capabilityVersion, cardDigest]
+      properties:
+        leaseEpoch: { type: integer, minimum: 1 }
+        peerId: { type: string }
+        endpoint: { type: string, description: Pre-registered loopback endpoint only }
+        skillId: { type: string }
+        capabilityVersion: { type: string }
+        cardDigest: { type: string, pattern: '^[a-f0-9]{64}$' }
+    A2AObserve:
+      type: object
+      required: [leaseEpoch, expectedRevision, source, responseJson]
+      properties:
+        leaseEpoch: { type: integer, minimum: 1 }
+        expectedRevision: { type: integer, minimum: 1 }
+        source: { enum: [SEND, GET] }
+        responseJson: { type: string, maxLength: 65536, description: Raw fixture A2A HTTP+JSON response }
+    A2ARecover:
+      type: object
+      required: [leaseEpoch]
+      properties:
+        leaseEpoch: { type: integer, minimum: 1 }
+    A2ADispatch:
+      type: object
+      required: [controlTaskId, peerId, endpoint, skillId, capabilityVersion, cardDigest, messageId, state, revision, sendAllowed]
+      properties:
+        controlTaskId: { type: string }
+        peerId: { type: string }
+        endpoint: { type: string }
+        skillId: { type: string }
+        capabilityVersion: { type: string }
+        cardDigest: { type: string }
+        messageId: { type: string }
+        state: { enum: [UNKNOWN, KNOWN, COMPLETED, BLOCKED] }
+        revision: { type: integer, minimum: 1 }
+        remoteTaskId: { type: [string, 'null'] }
+        contextId: { type: [string, 'null'] }
+        remoteState: { type: [string, 'null'] }
+        responseKind: { type: [string, 'null'] }
+        result: { type: [string, 'null'], maxLength: 512 }
+        sendAllowed: { type: boolean, description: True only for the transaction creating the original permit. Never retry a send on false. }
+        payloadJson: { type: [string, 'null'], description: Present only when sendAllowed is true }
+    InboundAgentCard:
+      type: object
+      required: [name, description, version, supportedInterfaces, capabilities, defaultInputModes, defaultOutputModes, skills]
+      properties:
+        name: { type: string }
+        description: { type: string }
+        version: { type: string }
+        supportedInterfaces:
+          type: array
+          items:
+            type: object
+            required: [url, protocolBinding, protocolVersion]
+            properties:
+              url: { type: string, format: uri }
+              protocolBinding: { const: HTTP+JSON }
+              protocolVersion: { const: "1.0" }
+        capabilities: { type: object }
+        securitySchemes: { type: object }
+        securityRequirements: { type: array, items: { type: object } }
+        defaultInputModes: { type: array, items: { const: text/plain } }
+        defaultOutputModes: { type: array, items: { const: text/plain } }
+        skills: { type: array, items: { type: object } }
+    InboundPart:
+      type: object
+      required: [text]
+      properties:
+        text: { type: string }
+        mediaType: { const: text/plain }
+    InboundMessage:
+      type: object
+      required: [messageId, role, parts]
+      properties:
+        messageId: { type: string, pattern: '^[A-Za-z0-9._:-]{1,128}$' }
+        role: { const: ROLE_USER }
+        parts: { type: array, minItems: 1, maxItems: 1, items: { $ref: '#/components/schemas/InboundPart' } }
+        taskId: { type: string, description: Not accepted for new task admission; continuation unsupported }
+        contextId: { type: string, description: Assigned by gateway; existing context reuse unsupported }
+    InboundSend:
+      type: object
+      required: [message]
+      properties:
+        message: { $ref: '#/components/schemas/InboundMessage' }
+        configuration:
+          type: object
+          properties:
+            returnImmediately: { type: boolean, default: false }
+            historyLength: { type: integer, minimum: 0 }
+            acceptedOutputModes: { type: array, items: { type: string } }
+    InboundTaskStatus:
+      type: object
+      required: [state, timestamp]
+      properties:
+        state: { enum: [TASK_STATE_SUBMITTED, TASK_STATE_WORKING, TASK_STATE_COMPLETED, TASK_STATE_FAILED, TASK_STATE_CANCELED] }
+        timestamp: { type: string, format: date-time }
+    InboundArtifact:
+      type: object
+      required: [artifactId, parts]
+      properties:
+        artifactId: { type: string }
+        parts: { type: array, items: { $ref: '#/components/schemas/InboundPart' } }
+    InboundTask:
+      type: object
+      required: [id, contextId, status]
+      properties:
+        id: { type: string }
+        contextId: { type: string }
+        status: { $ref: '#/components/schemas/InboundTaskStatus' }
+        artifacts: { type: array, items: { $ref: '#/components/schemas/InboundArtifact' } }
+        history: { type: array, items: { $ref: '#/components/schemas/InboundMessage' } }
+    InboundTaskEnvelope:
+      type: object
+      required: [task]
+      properties:
+        task: { $ref: '#/components/schemas/InboundTask' }
+    A2AStatusEvent:
+      type: object
+      required: [taskId, contextId, status]
+      properties:
+        taskId: { type: string }
+        contextId: { type: string }
+        status: { $ref: '#/components/schemas/InboundTaskStatus' }
+    A2AArtifactEvent:
+      type: object
+      required: [taskId, contextId, artifact]
+      properties:
+        taskId: { type: string }
+        contextId: { type: string }
+        artifact: { $ref: '#/components/schemas/InboundArtifact' }
+        append: { type: boolean }
+        lastChunk: { type: boolean }
+    A2AStreamResponse:
+      oneOf:
+        - $ref: '#/components/schemas/InboundTaskEnvelope'
+        - type: object
+          required: [statusUpdate]
+          properties:
+            statusUpdate: { $ref: '#/components/schemas/A2AStatusEvent' }
+        - type: object
+          required: [artifactUpdate]
+          properties:
+            artifactUpdate: { $ref: '#/components/schemas/A2AArtifactEvent' }
+    A2AError:
+      type: object
+      required: [error]
+      properties:
+        error:
+          type: object
+          required: [code, message, status, details]
+          properties:
+            code: { type: integer }
+            message: { type: string }
+            status: { type: string }
+            details: { type: array, items: { type: object } }
+    AgentMessageDelivery:
+      type: object
+      required: [deliveryId, messageId, a2aTaskId, contextId, artifactId, acknowledged]
+      properties:
+        deliveryId: { type: string }
+        messageId: { type: string }
+        a2aTaskId: { type: string }
+        contextId: { type: string }
+        artifactId: { type: string }
+        acknowledged: { type: boolean }
+    WorkerRegister:
+      type: object
+      required: [instanceKey, runtimeKind, runtimeVersion]
+      properties:
+        instanceKey: { type: string, pattern: '^[A-Za-z0-9._:-]{1,128}$' }
+        runtimeKind: { enum: [IN_PROCESS_TOOL, JAVA_SUBPROCESS, AGENTSCOPE_HARNESS, A2A_OUTBOUND, DSH_HARNESS] }
+        runtimeVersion: { enum: ["1.0.0", "2.0.5", "0.4.0-rc.1"] }
+    WorkerRegistration:
+      type: object
+      required: [registrationId, workerId, generation, instanceKey, runtimeKind, runtimeVersion, heartbeatSequence, expiresAt, runtimeProfile, workerType, live, supportedProfiles]
+      properties:
+        registrationId: { type: string }
+        workerId: { type: string }
+        generation: { type: integer, minimum: 1 }
+        instanceKey: { type: string }
+        runtimeKind: { enum: [IN_PROCESS_TOOL, JAVA_SUBPROCESS, AGENTSCOPE_HARNESS, A2A_OUTBOUND, DSH_HARNESS] }
+        runtimeVersion: { enum: ["1.0.0", "2.0.5", "0.4.0-rc.1"] }
+        heartbeatSequence: { type: integer, minimum: 0 }
+        expiresAt: { type: string, format: date-time }
+        runtimeProfile: { enum: [read-only-validation@1, graph-local@1, graph-a2a@1] }
+        workerType: { enum: [TOOL_EXECUTOR, GENERAL_AGENT] }
+        live: { type: boolean }
+        supportedProfiles: { type: array, items: { enum: [read-only-validation@1, graph-local@1, graph-a2a@1] } }
+    WorkerHeartbeat:
+      type: object
+      required: [sequence]
+      properties:
+        sequence: { type: integer, minimum: 1 }
+    WorkerClaim:
+      type: object
+      required: [claimKey]
+      properties:
+        claimKey: { type: string, pattern: '^[A-Za-z0-9._:-]{1,128}$' }
+        runtimeProfile: { type: [string, 'null'], enum: [read-only-validation@1, graph-local@1, graph-a2a@1, null], description: Optional selector defaults to registration primary profile }
+    WorkerReclaim:
+      type: object
+      required: [claimKey, previousAttemptId, expectedLeaseEpoch]
+      properties:
+        claimKey: { type: string, pattern: '^[A-Za-z0-9._:-]{1,128}$' }
+        previousAttemptId: { type: string }
+        expectedLeaseEpoch: { type: integer, minimum: 1 }
+    WorkerLeaseHeartbeat:
+      type: object
+      required: [leaseEpoch, sequence]
+      properties:
+        leaseEpoch: { type: integer, minimum: 1 }
+        sequence: { type: integer, minimum: 1 }
+    WorkerRelease:
+      type: object
+      required: [leaseEpoch]
+      properties:
+        leaseEpoch: { type: integer, minimum: 1 }
+    WorkerExecutionBinding:
+      type: object
+      required: [bindingId, registrationId, sessionId, workspaceId, workspaceAccess, runtimeProfile, runtimeKind, runtimeVersion, workerType, recoveryMode, workspaceRevision]
+      properties:
+        bindingId: { type: string }
+        registrationId: { type: string }
+        sessionId: { type: string }
+        workspaceId: { type: string }
+        workspaceAccess: { const: READ_ONLY }
+        runtimeProfile: { enum: [read-only-validation@1, graph-local@1, graph-a2a@1] }
+        runtimeKind: { enum: [IN_PROCESS_TOOL, JAVA_SUBPROCESS, AGENTSCOPE_HARNESS, A2A_OUTBOUND, DSH_HARNESS] }
+        runtimeVersion: { enum: ["1.0.0", "2.0.5", "0.4.0-rc.1"] }
+        workerType: { enum: [TOOL_EXECUTOR, GENERAL_AGENT] }
+        recoveryMode: { enum: [FRESH, REBUILD_FROM_IMMUTABLE_INPUT, REMOTE_OBSERVE_ONLY, RESUME_COMPATIBLE_CHECKPOINT] }
+        previousAttemptId: { type: [string, 'null'] }
+        workspaceRevision: { type: integer, minimum: 1 }
+        resumeCheckpoint:
+          oneOf:
+            - { $ref: '#/components/schemas/CheckpointDescriptor' }
+            - { type: 'null' }
+    CheckpointPublish:
+      type: object
+      required: [leaseEpoch, workspaceRevision, format, contentDigest, contentBase64]
+      properties:
+        leaseEpoch: { type: integer, minimum: 1 }
+        workspaceRevision: { type: integer, minimum: 1 }
+        format: { const: agentscope-json-file-state@2.0.5-v1 }
+        contentDigest: { type: string, pattern: '^[0-9a-f]{64}$' }
+        contentBase64: { type: string, contentEncoding: base64, maxLength: 87384, description: Decoded length 1 to 65536 bytes }
+    CheckpointDescriptor:
+      type: object
+      required: [checkpointId, sourceAttemptId, leaseEpoch, sessionId, controlTaskId, workspaceId, workspaceRevision, runtimeKind, runtimeVersion, format, inputDigest, contentDigest]
+      properties:
+        checkpointId: { type: string }
+        sourceAttemptId: { type: string }
+        leaseEpoch: { type: integer, minimum: 1 }
+        sessionId: { type: string }
+        controlTaskId: { type: string }
+        workspaceId: { type: string }
+        workspaceRevision: { type: integer, minimum: 1 }
+        runtimeKind: { const: AGENTSCOPE_HARNESS }
+        runtimeVersion: { const: '2.0.5' }
+        format: { const: agentscope-json-file-state@2.0.5-v1 }
+        inputDigest: { type: string, pattern: '^[0-9a-f]{64}$' }
+        contentDigest: { type: string, pattern: '^[0-9a-f]{64}$' }
+    CheckpointPayload:
+      type: object
+      required: [descriptor, contentBase64]
+      properties:
+        descriptor: { $ref: '#/components/schemas/CheckpointDescriptor' }
+        contentBase64: { type: string, contentEncoding: base64, maxLength: 87384 }
+    ManagedWorkerLease:
+      type: object
+      required: [lease, binding, replayed]
+      properties:
+        lease: { $ref: '#/components/schemas/Lease' }
+        binding: { $ref: '#/components/schemas/WorkerExecutionBinding' }
+        replayed: { type: boolean, description: Historical claim returned; does not renew or resurrect a lease }
+    ManagedLeaseStatus:
+      type: object
+      required: [attemptId, leaseEpoch, heartbeatSequence, expiresAt, state]
+      properties:
+        attemptId: { type: string }
+        leaseEpoch: { type: integer, minimum: 1 }
+        heartbeatSequence: { type: integer, minimum: 0 }
+        expiresAt: { type: string, format: date-time }
+        state: { enum: [RUNNING, EXPIRED, SUCCEEDED, FAILED] }

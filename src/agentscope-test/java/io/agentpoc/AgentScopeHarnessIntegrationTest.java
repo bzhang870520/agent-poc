@@ -5,6 +5,8 @@ import io.agentpoc.domain.Contracts.*;
 import io.agentpoc.graph.GraphService;
 import io.agentpoc.worker.*;
 import io.agentpoc.worker.WorkerGateway.*;
+import io.agentpoc.worker.CheckpointContract.*;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import io.zonky.test.db.postgres.embedded.EmbeddedPostgres;
 import org.junit.jupiter.api.Test;
 import org.springframework.boot.SpringApplication;
@@ -68,6 +70,127 @@ class AgentScopeHarnessIntegrationTest {
             assertThat(db.queryForObject("SELECT count(*) FROM cp_runtime_session",Long.class)).isEqualTo(1);
             assertThat(db.queryForObject("SELECT count(*) FROM cp_workspace",Long.class)).isEqualTo(1);
             assertThat(db.queryForObject("SELECT count(*) FROM cp_inbox",Long.class)).isEqualTo(1);
+        }
+    }
+
+    private ConfigurableApplicationContext start(EmbeddedPostgres pg){
+        return SpringApplication.run(ControlPlaneApplication.class,
+            "--server.port=0","--spring.datasource.url="+pg.getJdbcUrl("postgres","postgres"),
+            "--spring.datasource.username=postgres","--spring.datasource.password=",
+            "--poc.caller-token="+CALLER,"--poc.other-token=fixture-other","--poc.denied-token=fixture-denied",
+            "--poc.worker-token="+W1,"--poc.worker-harness-token="+W3,"--poc.worker-dsh-token=fixture-dsh",
+            "--poc.worker-gateway.required=true","--poc.openai.enabled=false");
+    }
+    private String admit(ConfigurableApplicationContext ctx,String key)throws Exception{
+        var p=call(ctx,"POST","/v1/plans:propose",CALLER,Map.of("goalId","goal.prepared","inputArtifactRef","artifact://sample@v1"));
+        assertThat(p.status()).isEqualTo(201);
+        var g=call(ctx,"POST","/v1/task-graphs:admit-plan",CALLER,Map.of("planId",p.field("$.planId"),"submissionKey",key));
+        assertThat(g.status()).isEqualTo(201);return g.field("$.graph.rootTaskId");
+    }
+    private Registration register(ConfigurableApplicationContext ctx,String key)throws Exception{
+        return read(ctx,call(ctx,"POST",BASE,W3,new Register(key,WorkerGateway.HARNESS,WorkerGateway.HARNESS_VERSION)),Registration.class);
+    }
+    private ManagedLease acquire(ConfigurableApplicationContext ctx,Registration r)throws Exception{
+        return read(ctx,call(ctx,"POST",BASE+"/"+r.registrationId()+"/leases:acquire",W3,new Claim("native-first",WorkerGateway.LOCAL_GRAPH)),ManagedLease.class);
+    }
+    private String checkpointPath(ManagedLease l){return BASE+"/"+l.binding().registrationId()+"/leases/"+l.lease().attemptId()+"/checkpoint";}
+    private Publish publish(ManagedLease l,AgentScopeCheckpointRuntime.Evidence e){
+        return new Publish(l.lease().leaseEpoch(),l.binding().workspaceRevision(),CheckpointContract.FORMAT,e.contentDigest(),e.contentBase64());
+    }
+    private ManagedLease reclaim(ConfigurableApplicationContext ctx,Registration r,ManagedLease old,String token)throws Exception{
+        return read(ctx,call(ctx,"POST",BASE+"/"+r.registrationId()+"/leases:reclaim",token,
+            new Reclaim("native-reclaim",old.lease().attemptId(),old.lease().leaseEpoch())),ManagedLease.class);
+    }
+    private void expire(ConfigurableApplicationContext ctx,Registration r,ManagedLease l){
+        var db=ctx.getBean(JdbcTemplate.class);
+        db.update("UPDATE cp_attempt SET expires_at=clock_timestamp()-interval '1 second' WHERE attempt_id=?",l.lease().attemptId());
+        db.update("UPDATE cp_worker_registration SET expires_at=clock_timestamp()-interval '1 second' WHERE registration_id=?",r.registrationId());
+    }
+    @Test void restoresActualNativeCompletedTurnAcrossTwoJvmsAndControlPlaneRestart()throws Exception{
+        try(var pg=EmbeddedPostgres.builder().setServerConfig("unix_socket_directories","").start()){
+            String root;ManagedLease original;Descriptor descriptor;Publish request;AgentScopeCheckpointRuntime.Evidence before;
+            try(var ctx=start(pg)){
+                root=admit(ctx,"native-restart");var reg=register(ctx,"native-a");original=acquire(ctx,reg);
+                before=new AgentScopeCheckpointRuntime(ctx.getBean(ObjectMapper.class)).checkpoint(original);
+                assertThat(before.modelCalls()).isEqualTo(2);assertThat(before.toolCalls()).isEqualTo(1);
+                request=publish(original,before);
+                String path=checkpointPath(original);
+                assertThat(call(ctx,"POST",path,W3,new Publish(1,1,"foreign-format",before.contentDigest(),before.contentBase64())).status()).isEqualTo(400);
+                assertThat(call(ctx,"POST",path,W3,new Publish(1,1,CheckpointContract.FORMAT,"0".repeat(64),before.contentBase64())).status()).isEqualTo(400);
+                assertThat(call(ctx,"POST",path,W1,request).status()).isEqualTo(404);
+                descriptor=read(ctx,call(ctx,"POST",path,W3,request),Descriptor.class);
+                assertThat(read(ctx,call(ctx,"POST",path,W3,request),Descriptor.class)).isEqualTo(descriptor);
+                byte[] different="different".getBytes(java.nio.charset.StandardCharsets.UTF_8);
+                assertThat(call(ctx,"POST",path,W3,new Publish(1,1,CheckpointContract.FORMAT,CheckpointContract.digest(different),
+                    java.util.Base64.getEncoder().encodeToString(different))).status()).isEqualTo(409);
+                assertThat(ctx.getBean(JdbcTemplate.class).queryForObject("SELECT count(*) FROM cp_session_checkpoint",Long.class)).isEqualTo(1);
+                expire(ctx,reg,original);
+            }
+            // First JVM and CP application have exited; only PostgreSQL retains native bytes.
+            try(var ctx=start(pg)){
+                var reg=register(ctx,"native-b");var replacement=reclaim(ctx,reg,original,W3);
+                assertThat(replacement.binding().recoveryMode()).isEqualTo(CheckpointContract.RESUME);
+                assertThat(replacement.binding().resumeCheckpoint()).isEqualTo(descriptor);
+                assertThat(replacement.binding().sessionId()).isEqualTo(original.binding().sessionId());
+                assertThat(replacement.binding().workspaceId()).isEqualTo(original.binding().workspaceId());
+                assertThat(replacement.lease().controlTaskId()).isEqualTo(original.lease().controlTaskId());
+                assertThat(replacement.lease().leaseEpoch()).isEqualTo(2);
+                assertThat(call(ctx,"POST",checkpointPath(original),W3,request).status()).isEqualTo(409);
+                String path=checkpointPath(replacement)+"?leaseEpoch=2";
+                assertThat(call(ctx,"GET",path,W1,null).status()).isEqualTo(404);
+                var dbBefore=ctx.getBean(JdbcTemplate.class);
+                // Integrity failure must stop native loading, not silently rebuild or execute.
+                byte[] persisted=dbBefore.queryForObject("SELECT content FROM cp_session_checkpoint WHERE checkpoint_id=?",byte[].class,descriptor.checkpointId());
+                dbBefore.update("UPDATE cp_session_checkpoint SET content=? WHERE checkpoint_id=?",new byte[]{1},descriptor.checkpointId());
+                assertThat(call(ctx,"GET",path,W3,null).status()).isEqualTo(409);
+                dbBefore.update("UPDATE cp_session_checkpoint SET content=? WHERE checkpoint_id=?",persisted,descriptor.checkpointId());
+                var payload=read(ctx,call(ctx,"GET",path,W3,null),Payload.class);
+                assertThat(payload.descriptor()).isEqualTo(descriptor);
+                var runtime=new AgentScopeCheckpointRuntime(ctx.getBean(ObjectMapper.class));
+                assertThatThrownBy(()->new AgentScopeHarnessRuntime().runWithEvidence(replacement)).isInstanceOf(java.io.IOException.class);
+                assertThatThrownBy(()->runtime.resume(replacement,new Payload(descriptor,"YQ=="))).isInstanceOf(java.io.IOException.class);
+                var after=runtime.resume(replacement,payload);
+                assertThat(after.processId()).isNotEqualTo(before.processId());
+                assertThat(after.historicalMarker()).isEqualTo(before.historicalMarker());
+                assertThat(after.result()).isEqualTo(before.result());
+                assertThat(after.modelCalls()).isEqualTo(1);assertThat(after.toolCalls()).isZero();
+                var done=new Completion("native-final",2,1,after.result(),null);
+                String completion=BASE+"/"+reg.registrationId()+"/leases/"+replacement.lease().attemptId()+"/events";
+                assertThat(call(ctx,"POST",completion,W3,done).status()).isEqualTo(200);
+                assertThat(call(ctx,"POST",completion,W3,done).field("$.replayed")).isEqualTo("true");
+                assertThat(call(ctx,"GET",path,W3,null).status()).isEqualTo(409);
+                assertThat(call(ctx,"GET","/v1/tasks/"+root,CALLER,null).field("$.status")).isEqualTo("COMPLETED");
+                var db=ctx.getBean(JdbcTemplate.class);
+                assertThat(db.queryForObject("SELECT count(*) FROM cp_session_checkpoint",Long.class)).isEqualTo(1);
+                assertThat(db.queryForObject("SELECT count(*) FROM cp_attempt",Long.class)).isEqualTo(2);
+                assertThat(db.queryForObject("SELECT count(*) FROM cp_runtime_session",Long.class)).isEqualTo(1);
+                assertThat(db.queryForObject("SELECT count(*) FROM cp_workspace",Long.class)).isEqualTo(1);
+                assertThat(db.queryForObject("SELECT count(*) FROM cp_inbox",Long.class)).isEqualTo(1);
+                System.out.println("M12 native restart: distinct JVMs plus CP restart; historical marker recovered from model input; first tool calls=1, resumed=0; one logical result.");
+            }
+            // Schema initialization must also tolerate already persisted RESUME bindings.
+            try(var ctx=start(pg)){
+                assertThat(call(ctx,"GET","/v1/tasks/"+root,CALLER,null).field("$.status")).isEqualTo("COMPLETED");
+                assertThat(ctx.getBean(JdbcTemplate.class).queryForObject("SELECT count(*) FROM cp_worker_execution_binding WHERE recovery_mode='RESUME_COMPATIBLE_CHECKPOINT'",Long.class)).isEqualTo(1);
+            }
+        }
+    }
+    @Test void changedWorkspaceRevisionRebuildsAndCannotLoadOldNativeState()throws Exception{
+        try(var pg=EmbeddedPostgres.builder().setServerConfig("unix_socket_directories","").start();var ctx=start(pg)){
+            admit(ctx,"native-workspace-change");var reg=register(ctx,"native-a");var original=acquire(ctx,reg);
+            var before=new AgentScopeCheckpointRuntime(ctx.getBean(ObjectMapper.class)).checkpoint(original);
+            read(ctx,call(ctx,"POST",checkpointPath(original),W3,publish(original,before)),Descriptor.class);
+            var db=ctx.getBean(JdbcTemplate.class);
+            db.update("UPDATE cp_workspace SET revision=revision+1 WHERE workspace_id=?",original.binding().workspaceId());
+            assertThat(call(ctx,"POST",checkpointPath(original),W3,publish(original,before)).status()).isEqualTo(409);
+            expire(ctx,reg,original);
+            var replacement=reclaim(ctx,register(ctx,"native-b"),original,W3);
+            assertThat(replacement.binding().recoveryMode()).isEqualTo("REBUILD_FROM_IMMUTABLE_INPUT");
+            assertThat(replacement.binding().resumeCheckpoint()).isNull();
+            assertThat(replacement.binding().workspaceRevision()).isEqualTo(2);
+            assertThat(call(ctx,"GET",checkpointPath(replacement)+"?leaseEpoch=2",W3,null).status()).isEqualTo(409);
+            var fresh=new AgentScopeHarnessRuntime().runWithEvidence(replacement);
+            assertThat(fresh.result()).isEqualTo(before.result());assertThat(fresh.toolCalls()).isEqualTo(1);
         }
     }
 }

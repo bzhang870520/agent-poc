@@ -1,6 +1,7 @@
 package io.agentpoc.worker;
 
 import io.agentpoc.domain.Contracts.*;
+import io.agentpoc.worker.CheckpointContract.*;
 import io.agentpoc.domain.Failure;
 import io.agentpoc.registry.FixtureRegistry;
 import io.agentpoc.graph.GraphService;
@@ -29,7 +30,8 @@ public class WorkerGateway {
     public record Registration(String registrationId,String workerId,long generation,String instanceKey,String runtimeKind,
                                String runtimeVersion,long heartbeatSequence,Instant expiresAt,String runtimeProfile,String workerType,boolean live,List<String> supportedProfiles) {}
     public record Binding(String bindingId,String registrationId,String sessionId,String workspaceId,String workspaceAccess,
-                          String runtimeProfile,String runtimeKind,String runtimeVersion,String workerType,String recoveryMode,String previousAttemptId) {}
+                          String runtimeProfile,String runtimeKind,String runtimeVersion,String workerType,String recoveryMode,String previousAttemptId,
+                          long workspaceRevision,Descriptor resumeCheckpoint) {}
     public record ManagedLease(Lease lease,Binding binding,boolean replayed) {}
     public record LeaseStatus(String attemptId,long leaseEpoch,long heartbeatSequence,Instant expiresAt,String state) {}
     private record Reg(String id,String tenant,String worker,long generation,String instance,String kind,String version,
@@ -154,7 +156,8 @@ public class WorkerGateway {
         JOIN cp_workspace w USING(workspace_id) WHERE b.attempt_id=?
         """,(r,n)->new Binding(r.getString("binding_id"),r.getString("registration_id"),r.getString("session_id"),
         r.getString("workspace_id"),r.getString("access_mode"),r.getString("runtime_profile"),r.getString("runtime_kind"),
-        r.getString("runtime_version"),workerType(r.getString("runtime_kind")),r.getString("recovery_mode"),r.getString("previous_attempt_id")),attempt).getFirst();}
+        r.getString("runtime_version"),workerType(r.getString("runtime_kind")),r.getString("recovery_mode"),r.getString("previous_attempt_id"),r.getLong("workspace_revision"),
+        descriptor(r.getString("resume_checkpoint_id"))),attempt).getFirst();}
     private ManagedLease envelope(String attempt,boolean replayed){
         Work w=work(attempt,false);
         return new ManagedLease(new Lease(w.attempt(),w.task(),w.worker(),w.epoch(),w.expires(),w.capability(),w.version(),w.seed(),graphs.work(w.task())),binding(attempt),replayed);
@@ -163,11 +166,11 @@ public class WorkerGateway {
         return db.query("SELECT attempt_id FROM cp_worker_execution_binding WHERE registration_id=? AND claim_key=?",
             (rs,n)->rs.getString(1),r.id(),claim).stream().findFirst().orElse(null);
     }
-    private void bind(Reg r,String attempt,String session,String claim,String previous,String profile,String recovery){
+    private void bind(Reg r,String attempt,String session,String claim,String previous,String profile,String recovery,long workspaceRevision,String checkpoint){
         db.update("""
             INSERT INTO cp_worker_execution_binding(binding_id,attempt_id,registration_id,session_id,claim_key,previous_attempt_id,
-                runtime_profile,runtime_kind,runtime_version,recovery_mode) VALUES (?,?,?,?,?,?,?,?,?,?)
-            """,id(),attempt,r.id(),session,claim,previous,profile,r.kind(),r.version(),recovery);
+                runtime_profile,runtime_kind,runtime_version,recovery_mode,workspace_revision,resume_checkpoint_id) VALUES (?,?,?,?,?,?,?,?,?,?,?,?)
+            """,id(),attempt,r.id(),session,claim,previous,profile,r.kind(),r.version(),recovery,workspaceRevision,checkpoint);
     }
     public Optional<ManagedLease> acquire(Principal worker,String registration,Claim claim){
         if(claim==null||!key(claim.claimKey()))throw Failure.bad("Valid claimKey required");
@@ -194,7 +197,7 @@ public class WorkerGateway {
             String session=id();
             db.update("INSERT INTO cp_runtime_session(session_id,control_task_id,workspace_id,context_format) VALUES (?,?,?,'fixture-input-v1')",
                 session,l.controlTaskId(),workspace);
-            bind(r,l.attemptId(),session,claim.claimKey(),null,profile,"FRESH");
+            bind(r,l.attemptId(),session,claim.claimKey(),null,profile,"FRESH",workspaceRevision(workspace),null);
             if(!getReg(r.id(),false).live())throw Failure.conflict("Registration expired during acquisition");
             return Optional.of(envelope(l.attemptId(),false));
         });
@@ -243,7 +246,8 @@ public class WorkerGateway {
             }
             Work old=work(claim.previousAttemptId(),true);
             if(!r.tenant().equals(old.tenant()))throw Failure.missing();
-            String profile=binding(old.attempt()).runtimeProfile();
+            Binding oldBinding=binding(old.attempt());
+            String profile=oldBinding.runtimeProfile();
             if(!profiles(r.kind()).contains(profile)||!FixtureRegistry.VERSION.equals(old.version()))throw Failure.forbidden();
             String recovery="REBUILD_FROM_IMMUTABLE_INPUT";
             if(PROFILE.equals(profile)){
@@ -263,6 +267,13 @@ public class WorkerGateway {
             if(old.epoch()!=claim.expectedLeaseEpoch()||!"RUNNING".equals(old.status())||!"RUNNING".equals(old.taskStatus())||
                 (old.live()&&oldReg.live()))throw Failure.conflict("Previous attempt not expired or no longer current");
             capacity(r);
+            long workspaceRevision=workspaceRevision(oldBinding.workspaceId());
+            Descriptor prior=checkpointForAttempt(old.attempt());
+            String checkpoint=null;
+            if(LOCAL_GRAPH.equals(profile)&&prior!=null&&old.attempt().equals(prior.sourceAttemptId())&&old.epoch()==prior.leaseEpoch()
+                && compatible(prior,r,oldBinding,workspaceRevision,envelope(old.attempt(),false).lease())){
+                recovery=CheckpointContract.RESUME;checkpoint=prior.checkpointId();
+            }
             if(!getReg(r.id(),false).live())throw Failure.conflict("Replacement registration expired");
             String attempt=id();long epoch=old.epoch()+1,revision=old.revision()+1;
             db.update("UPDATE cp_attempt SET status='EXPIRED' WHERE attempt_id=?",old.attempt());
@@ -270,8 +281,79 @@ public class WorkerGateway {
                 attempt,old.task(),r.worker(),epoch);
             db.update("UPDATE cp_task SET revision=? WHERE control_task_id=?",revision,old.task());
             db.update("INSERT INTO cp_task_event(control_task_id,task_revision,event_type) VALUES (?,?,'WorkerRebound')",old.task(),revision);
-            bind(r,attempt,old.session(),claim.claimKey(),old.attempt(),profile,recovery);
+            bind(r,attempt,old.session(),claim.claimKey(),old.attempt(),profile,recovery,workspaceRevision,checkpoint);
             return envelope(attempt,false);
+        });
+    }
+    private long workspaceRevision(String workspace){
+        return db.queryForObject("SELECT revision FROM cp_workspace WHERE workspace_id=? FOR SHARE",Long.class,workspace);
+    }
+    private static final RowMapper<Descriptor> CHECKPOINT=(r,n)->new Descriptor(r.getString("checkpoint_id"),r.getString("attempt_id"),
+        r.getLong("lease_epoch"),r.getString("session_id"),r.getString("control_task_id"),r.getString("workspace_id"),
+        r.getLong("workspace_revision"),r.getString("runtime_kind"),r.getString("runtime_version"),r.getString("format"),
+        r.getString("input_digest"),r.getString("content_digest"));
+    private Descriptor descriptor(String checkpoint){
+        if(checkpoint==null)return null;
+        return db.query("SELECT * FROM cp_session_checkpoint WHERE checkpoint_id=?",CHECKPOINT,checkpoint)
+            .stream().findFirst().orElseThrow(Failure::missing);
+    }
+    private Descriptor checkpointForAttempt(String attempt){
+        return db.query("SELECT * FROM cp_session_checkpoint WHERE attempt_id=?",CHECKPOINT,attempt).stream().findFirst().orElse(null);
+    }
+    private static boolean compatible(Descriptor c,Reg r,Binding b,long revision,Lease l){
+        return CheckpointContract.supports(r.kind(),r.version(),c.format())&&r.kind().equals(c.runtimeKind())&&r.version().equals(c.runtimeVersion())
+            &&c.sessionId().equals(b.sessionId())&&c.controlTaskId().equals(l.controlTaskId())&&c.workspaceId().equals(b.workspaceId())
+            &&c.workspaceRevision()==revision&&c.inputDigest().equals(CheckpointContract.inputDigest(l));
+    }
+    private void requireLiveCheckpointLease(Reg r,Work w){
+        if(!w.live()||!"RUNNING".equals(w.status())||!"RUNNING".equals(w.taskStatus())||!getReg(r.id(),false).live())
+            throw Failure.conflict("Checkpoint lease expired or closed");
+    }
+    public Descriptor publishCheckpoint(Principal worker,String registration,String attempt,Publish request){
+        if(request==null||request.leaseEpoch()<1||request.workspaceRevision()<1||!CheckpointContract.FORMAT.equals(request.format()))
+            throw Failure.bad("Unsupported checkpoint request or format");
+        final byte[] content;
+        try{content=CheckpointContract.decode(request.contentBase64(),request.contentDigest());}
+        catch(IllegalArgumentException e){throw Failure.bad("Invalid checkpoint bytes or digest");}
+        return tx.execute(s->{
+            Reg r=current(worker,registration);Work w=work(attempt,true);owner(worker,r,w,request.leaseEpoch());
+            requireLiveCheckpointLease(r,w);
+            Binding b=binding(attempt);
+            if(!LOCAL_GRAPH.equals(b.runtimeProfile())||!CheckpointContract.supports(r.kind(),r.version(),request.format())
+                ||!GraphService.BINDING.equals(w.bindingRef())||!Set.of(GraphService.PREPARE,GraphService.ANALYZE_LOCAL,GraphService.COMBINE).contains(w.capability()))
+                throw Failure.forbidden();
+            graphs.checkCurrentCapability(w.task());
+            long revision=workspaceRevision(b.workspaceId());
+            if(revision!=b.workspaceRevision()||revision!=request.workspaceRevision())throw Failure.conflict("Workspace revision changed");
+            String input=CheckpointContract.inputDigest(envelope(attempt,false).lease());
+            Descriptor existing=checkpointForAttempt(attempt);
+            if(existing!=null){
+                if(!existing.contentDigest().equals(request.contentDigest())||!existing.inputDigest().equals(input)
+                    ||existing.workspaceRevision()!=revision)throw Failure.conflict("Checkpoint already committed with different content");
+                return existing;
+            }
+            String checkpoint=id();
+            requireLiveCheckpointLease(r,work(attempt,false));
+            db.update("""
+                INSERT INTO cp_session_checkpoint(checkpoint_id,attempt_id,session_id,control_task_id,workspace_id,workspace_revision,
+                  lease_epoch,runtime_kind,runtime_version,format,input_digest,content_digest,content) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)
+                """,checkpoint,attempt,b.sessionId(),w.task(),b.workspaceId(),revision,w.epoch(),r.kind(),r.version(),request.format(),
+                input,request.contentDigest(),content);
+            return descriptor(checkpoint);
+        });
+    }
+    public Payload loadCheckpoint(Principal worker,String registration,String attempt,long epoch){
+        return tx.execute(s->{
+            Reg r=current(worker,registration);Work w=work(attempt,true);owner(worker,r,w,epoch);requireLiveCheckpointLease(r,w);
+            Binding b=binding(attempt);Descriptor c=b.resumeCheckpoint();
+            if(!CheckpointContract.RESUME.equals(b.recoveryMode())||c==null)throw Failure.conflict("No compatible checkpoint selected");
+            graphs.checkCurrentCapability(w.task());
+            if(!compatible(c,r,b,workspaceRevision(b.workspaceId()),envelope(attempt,false).lease())||
+                !Objects.equals(c.sourceAttemptId(),b.previousAttemptId())||c.leaseEpoch()+1!=w.epoch())
+                throw Failure.conflict("Checkpoint no longer compatible");
+            byte[] content=db.queryForObject("SELECT content FROM cp_session_checkpoint WHERE checkpoint_id=?",byte[].class,c.checkpointId());
+            if(content==null||!CheckpointContract.digest(content).equals(c.contentDigest()))throw Failure.conflict("Checkpoint integrity failed");
+            return new Payload(c,Base64.getEncoder().encodeToString(content));
         });
     }
     public CompletionReceipt complete(Principal worker,String registration,String attempt,Completion event){
