@@ -1,8 +1,10 @@
 # 04｜Task & Approval 评审草案
 
-状态：Proposal（待评审）。前置：[Identity & Assignment](identity-assignment-v0.1.md)、[Capability & Registry](capability-registry-v0.1.md)、[Delegation & Policy](delegation-policy-v0.1.md)。本模块定义持久任务、执行尝试、动作与审批的闭环，不预设业务工作流或 Harness 的内部 Session 数据结构。
+状态：核心原则与任务图方向已确认（2026-12-29）；接口候选与验收待细化。前置：[Identity & Assignment](identity-assignment-v0.1.md)、[Capability & Registry](capability-registry-v0.1.md)、[Delegation & Policy](delegation-policy-v0.1.md)。本模块定义持久任务、执行尝试、动作与审批的闭环，不预设业务工作流或 Harness 的内部 Session 数据结构。
 
 ## ADR-04：Task 是控制面持久化工作单元，不是 Session 或执行尝试
+
+图结构增补：见 [TaskGraph 与 A2A 兼容设计](task-graph-a2a-v0.1.md)。TaskGraph、TaskNode、TaskEdge 明确建模，TaskRelation 保留委派或其他关联的表达；图中的可执行节点引用 Control Task。
 
 ```mermaid
 erDiagram
@@ -29,7 +31,7 @@ erDiagram
 | Delivery | deliveryId, taskId, recipientPrincipalId, messageId, status；逻辑结果投递独立于 Task 完成 |
 | SessionRef | harnessType, sessionId, checkpointRef；上下文连续性属于 Runtime |
 
-同一个 Task 可以跨多个 Attempt 执行；同一个 Session 可关联多个 Task（关联及上下文访问单独授权），而不是 Task 生命周期由 Session 决定。可选 Parent Task → Child Task 表达业务委派及依赖，子 Task 不自动继承全部上下文或权限，父任务完成由明确的结果契约决定。第一阶段只验证单 Task 和可选一个 Child，不要求动态 DAG 引擎。
+同一个 Task 可以跨多个 Attempt 执行；同一个 Session 可关联多个 Task（关联及上下文访问单独授权），而不是 Task 生命周期由 Session 决定。可选 Parent Task → Child Task 表达业务委派及依赖，子 Task 不自动继承全部上下文或权限，父任务完成由明确的结果契约决定。第一阶段采用最小合成任务图验证单节点及扇出/汇合，支持版本化增量关系；不要求实现完整动态 DAG 引擎或图数据库。
 
 ## 1. Task 主状态
 
@@ -180,12 +182,12 @@ tenantId、callerPrincipalId 等由认证上下文取得。错误区分无权、
 | 员工离线、组织任务完成 | 一个逻辑 Inbox 结果独立可送达/ACK |
 | 用户显式取消但存在未知外部写入 | 不把取消请求误判为“效果未发生”；独立对账并记录实际结果 |
 
-## 待评审的三个原则
+## 已确认的核心原则（2026-12-29）
 
 1. Task 是持久的控制面事实源，Session/Attempt/Action/Approval/Delivery 分开建模；允许受限父子 Task，不把组织协同硬编码成固定工作流。
 2. 创建任务幂等与动作效果幂等分别设计，结果未知必须对账；Worker 换实例不产生重复业务动作。
 3. 审批绑定可核验动作及依据，执行前重新判定当前权限；服务端断线不取消 Task，结果投递独立闭环。
 
-确认后进入 WorkerBinding & Event。
+以上原则与图结构方向已确认；图的具体字段与接口在增补文档内仍为候选。进入 WorkerBinding & Event。
 
 参考：[A2A 1.0 specification](https://a2a-protocol.org/v1.0.0/specification/)、[AWS 幂等 API 设计](https://aws.amazon.com/builders-library/making-retries-safe-with-idempotent-APIs/)、[RFC 9110 §13.1.1](https://www.rfc-editor.org/rfc/rfc9110.html#section-13.1.1)。
