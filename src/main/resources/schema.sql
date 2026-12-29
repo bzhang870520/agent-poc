@@ -266,3 +266,40 @@ ALTER TABLE cp_graph_revision_history ADD CONSTRAINT cp_graph_history_prior_fk F
 ALTER TABLE cp_graph_replan_proposal DROP CONSTRAINT IF EXISTS cp_replan_revision_fk;
 ALTER TABLE cp_graph_replan_proposal ADD CONSTRAINT cp_replan_revision_fk FOREIGN KEY(graph_id,expected_graph_revision)
  REFERENCES cp_graph_revision_history(graph_id,graph_revision);
+
+-- In-flight pre-M7 attempts lack a durable send record: fail closed on upgrade.
+ALTER TABLE cp_attempt ADD COLUMN IF NOT EXISTS a2a_journal_enabled boolean NOT NULL DEFAULT false;
+ALTER TABLE cp_attempt ALTER COLUMN a2a_journal_enabled SET DEFAULT true;
+
+-- M7: independent durable outbound interaction. UNKNOWN means a send permit was committed,
+-- not that the remote peer received the message. No automatic replay of this permit.
+CREATE TABLE IF NOT EXISTS cp_a2a_dispatch (
+    control_task_id text PRIMARY KEY REFERENCES cp_task(control_task_id),
+    tenant_id text NOT NULL,
+    peer_id text NOT NULL,
+    endpoint text NOT NULL,
+    skill_id text NOT NULL,
+    capability_version text NOT NULL,
+    card_digest text NOT NULL,
+    message_id text NOT NULL UNIQUE,
+    payload_json text NOT NULL,
+    state text NOT NULL CHECK(state IN ('UNKNOWN','KNOWN','COMPLETED','BLOCKED')),
+    revision bigint NOT NULL CHECK(revision>0),
+    remote_task_id text,
+    context_id text,
+    remote_state text,
+    response_kind text CHECK(response_kind IN ('TASK','MESSAGE')),
+    result text,
+    CHECK ((state='COMPLETED')=(result IS NOT NULL)),
+    CHECK (state<>'KNOWN' OR remote_task_id IS NOT NULL),
+    UNIQUE(tenant_id,peer_id,endpoint,remote_task_id)
+);
+CREATE TABLE IF NOT EXISTS cp_a2a_observation (
+    control_task_id text NOT NULL REFERENCES cp_a2a_dispatch(control_task_id),
+    revision bigint NOT NULL,
+    attempt_id text NOT NULL REFERENCES cp_attempt(attempt_id),
+    source text NOT NULL CHECK(source IN ('PERMIT','SEND','GET')),
+    digest text NOT NULL,
+    observed_at timestamptz NOT NULL DEFAULT clock_timestamp(),
+    PRIMARY KEY(control_task_id,revision)
+);

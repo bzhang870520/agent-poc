@@ -2,6 +2,15 @@ package io.agentpoc;
 
 import com.jayway.jsonpath.JsonPath;
 import io.agentpoc.domain.Contracts.*;
+import io.agentpoc.a2a.A2ADispatchService.*;
+import io.agentpoc.a2a.A2AWorkerClient;
+import io.agentpoc.a2a.A2AWorkerClient.RegisteredPeer;
+import com.sun.net.httpserver.HttpServer;
+import java.net.InetSocketAddress;
+import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicReference;
+import java.util.List;
 import io.agentpoc.graph.GraphService;
 import tools.jackson.databind.ObjectMapper;
 import java.util.Map;
@@ -100,12 +109,22 @@ class PersistedReplayRestartTest {
     private Response complete(ConfigurableApplicationContext ctx, Lease l,Completion c)throws Exception{
         return request(ctx,"POST","/v1/executions/"+l.attemptId()+"/events",WORKER,ctx.getBean(ObjectMapper.class).writeValueAsString(c));
     }
-    private Completion fixtureResult(Lease l){
+    private Completion fixtureResult(ConfigurableApplicationContext ctx,Lease l)throws Exception{
         // Isolate restart persistence from transport: actual A2A wire paths tested separately.
-        A2AReceipt receipt=GraphService.remote(l.capabilityId())?new A2AReceipt(GraphService.peer(l.capabilityId()),
-            "http://127.0.0.1:9999",GraphService.skill(l.capabilityId()),"a".repeat(64),"msg-"+l.attemptId(),
-            "remote-"+l.attemptId(),"fixture-context","TASK"):null;
-        return new Completion("event-"+l.attemptId(),1,1,GraphService.expected(l.capabilityId(),l.inputArtifactRef(),l.graphWork()),receipt);
+        if(GraphService.remote(l.capabilityId())){
+            String path="/v1/executions/"+l.attemptId()+"/a2a";
+            var json=ctx.getBean(ObjectMapper.class);
+            var permit=post(ctx,path+":begin",WORKER,new Begin(l.leaseEpoch(),GraphService.peer(l.capabilityId()),
+                "http://127.0.0.1:9999",GraphService.skill(l.capabilityId()),"1.0.0","a".repeat(64)));
+            assertThat(permit.code()).isEqualTo(200);
+            var result=GraphService.expected(l.capabilityId(),l.inputArtifactRef(),l.graphWork());
+            String raw=json.writeValueAsString(Map.of("task",Map.of("id","remote-"+l.attemptId(),"contextId","fixture-context",
+                "status",Map.of("state","TASK_STATE_COMPLETED"),"artifacts",List.of(Map.of("artifactId","fixture-artifact","parts",List.of(Map.of("text",result)))))));
+            var observed=post(ctx,path+":observe",WORKER,new Observe(l.leaseEpoch(),1,"SEND",raw));
+            assertThat(observed.code()).isEqualTo(200);
+            return json.readValue(observed.body(),Dispatch.class).completion(l.leaseEpoch());
+        }
+        return new Completion("event-"+l.attemptId(),l.leaseEpoch(),1,GraphService.expected(l.capabilityId(),l.inputArtifactRef(),l.graphWork()),null);
     }
     @Test void graphJoinAndA2aReceiptSurviveControlPlaneRestart()throws Exception{
         try(var pg=EmbeddedPostgres.builder().start()){
@@ -117,9 +136,9 @@ class PersistedReplayRestartTest {
                     Map.of("submissionKey","restart-graph","inputArtifactRef","artifact://sample@v1")));
                 assertThat(submit.code()).isEqualTo(201);
                 graph=submit.field("$.graph.graphId");root=submit.field("$.graph.rootTaskId");
-                var p=claim(first);assertThat(complete(first,p,fixtureResult(p)).code()).isEqualTo(200);
+                var p=claim(first);assertThat(complete(first,p,fixtureResult(first,p)).code()).isEqualTo(200);
                 one=claim(first);two=claim(first);
-                firstReceipt=fixtureResult(one);secondReceipt=fixtureResult(two);
+                firstReceipt=fixtureResult(first,one);secondReceipt=fixtureResult(first,two);
                 assertThat(complete(first,one,firstReceipt).code()).isEqualTo(200);
                 assertThat(request(first,"POST","/v1/worker-leases:acquire?profile=graph-v1",WORKER,null).code()).isEqualTo(204);
                 assertThat(first.getBean(JdbcTemplate.class).queryForObject("SELECT count(*) FROM cp_a2a_interaction",Long.class)).isEqualTo(1);
@@ -132,7 +151,7 @@ class PersistedReplayRestartTest {
                 assertThat(join.capabilityId()).isEqualTo(GraphService.COMBINE);
                 assertThat(join.graphWork().inputs()).hasSize(2);
                 assertThat(request(restarted,"POST","/v1/worker-leases:acquire?profile=graph-v1",WORKER,null).code()).isEqualTo(204);
-                assertThat(complete(restarted,join,fixtureResult(join)).code()).isEqualTo(200);
+                assertThat(complete(restarted,join,fixtureResult(restarted,join)).code()).isEqualTo(200);
                 var db=restarted.getBean(JdbcTemplate.class);
                 assertThat(db.queryForObject("SELECT count(*) FROM cp_task",Long.class)).isEqualTo(5);
                 assertThat(db.queryForObject("SELECT count(*) FROM cp_a2a_interaction",Long.class)).isEqualTo(2);
@@ -140,6 +159,71 @@ class PersistedReplayRestartTest {
                 assertThat(request(restarted,"GET","/v1/tasks/"+root,CALLER,null).field("$.status")).isEqualTo("COMPLETED");
             }
         }
+    }
+
+    @Test void realRemoteTaskSurvivesControlPlaneRestartAndExpiredLease()throws Exception{
+        var peer=HttpServer.create(new InetSocketAddress("127.0.0.1",0),0);
+        String endpoint="http://127.0.0.1:"+peer.getAddress().getPort();
+        var registration=new RegisteredPeer(GraphService.peer(GraphService.ANALYZE),URI.create(endpoint),GraphService.ANALYZE,
+            "1.0.0",GraphService.skill(GraphService.ANALYZE),"1.0.0");
+        var sends=new AtomicInteger();var gets=new AtomicInteger();var complete=new AtomicBoolean();
+        var messageId=new AtomicReference<String>();var json=new ObjectMapper();
+        peer.createContext("/.well-known/agent-card.json",x->respond(x,json,Map.of("version","1.0.0",
+            "supportedInterfaces",List.of(Map.of("url",endpoint,"protocolBinding","HTTP+JSON","protocolVersion","1.0")),
+            "skills",List.of(Map.of("id",registration.skillId(),"inputModes",List.of("text/plain"),"outputModes",List.of("text/plain"))))));
+        peer.createContext("/message:send",x->{sends.incrementAndGet();
+            messageId.set(json.readTree(x.getRequestBody().readAllBytes()).path("message").path("messageId").asText());
+            respond(x,json,Map.of("task",Map.of("id","restart-peer-task","contextId","restart-peer-context",
+                "status",Map.of("state","TASK_STATE_WORKING"))));});
+        peer.createContext("/tasks/restart-peer-task",x->{gets.incrementAndGet();
+            respond(x,json,Map.of("id","restart-peer-task","contextId","restart-peer-context",
+                "status",Map.of("state",complete.get()?"TASK_STATE_COMPLETED":"TASK_STATE_WORKING"),
+                "artifacts",List.of(Map.of("artifactId","restart-peer-artifact","parts",List.of(Map.of("text","analyzed:prepared:artifact://sample@v1"))))));});
+        peer.start();
+        try(var pg=EmbeddedPostgres.builder().start()){
+            Lease remote;String root;
+            try(var first=start(pg)){
+                var proposal=post(first,"/v1/plans:propose",CALLER,Map.of("goalId","goal.analysis","inputArtifactRef","artifact://sample@v1"));
+                var admission=post(first,"/v1/task-graphs:admit-plan",CALLER,Map.of("planId",proposal.field("$.planId"),"submissionKey","m7-restart"));
+                root=admission.field("$.graph.rootTaskId");
+                var prep=claim(first);assertThat(complete(first,prep,fixtureResult(first,prep)).code()).isEqualTo(200);
+                remote=claim(first);assertThat(remote.capabilityId()).isEqualTo(GraphService.ANALYZE);
+                var client=new A2AWorkerClient(first.getBean(ObjectMapper.class),
+                    URI.create("http://127.0.0.1:"+first.getEnvironment().getRequiredProperty("local.server.port")),WORKER);
+                assertThat(client.advance(remote,registration)).isEmpty();
+                assertThat(sends).hasValue(1);assertThat(gets).hasValue(1);
+                var db=first.getBean(JdbcTemplate.class);
+                assertThat(db.queryForObject("SELECT state FROM cp_a2a_dispatch",String.class)).isEqualTo("KNOWN");
+                db.update("UPDATE cp_attempt SET expires_at=clock_timestamp()-interval '1 second' WHERE attempt_id=?",remote.attemptId());
+                var replan=post(first,"/v1/task-graphs/"+admission.field("$.graph.graphId")+":propose-replan",CALLER,Map.of("expectedGraphRevision",1));
+                assertThat(replan.code()).isEqualTo(201);
+                var blocked=post(first,"/v1/task-graphs/"+admission.field("$.graph.graphId")+":apply-replan",CALLER,
+                    Map.of("expectedGraphRevision",1,"planId",replan.field("$.plan.planId"),"patchKey","m7-inflight"));
+                assertThat(blocked.code()).isEqualTo(409);
+            }
+            complete.set(true);
+            try(var restarted=start(pg)){
+                var client=new A2AWorkerClient(restarted.getBean(ObjectMapper.class),
+                    URI.create("http://127.0.0.1:"+restarted.getEnvironment().getRequiredProperty("local.server.port")),WORKER);
+                var lease=client.recover(remote);
+                assertThat(lease.controlTaskId()).isEqualTo(remote.controlTaskId());assertThat(lease.leaseEpoch()).isEqualTo(2);
+                var result=client.execute(lease,registration);
+                assertThat(result.a2aReceipt().messageId()).isEqualTo(messageId.get());
+                assertThat(result.a2aReceipt().remoteTaskId()).isEqualTo("restart-peer-task");
+                assertThat(sends).hasValue(1);assertThat(gets).hasValue(2);
+                assertThat(complete(restarted,lease,result).code()).isEqualTo(200);
+                assertThat(complete(restarted,lease,result).field("$.replayed")).isEqualTo("true");
+                assertThat(request(restarted,"GET","/v1/tasks/"+root,CALLER,null).field("$.status")).isEqualTo("COMPLETED");
+                var db=restarted.getBean(JdbcTemplate.class);
+                assertThat(db.queryForObject("SELECT count(*) FROM cp_a2a_dispatch",Long.class)).isEqualTo(1);
+                assertThat(db.queryForObject("SELECT count(*) FROM cp_a2a_interaction",Long.class)).isEqualTo(1);
+                assertThat(db.queryForObject("SELECT count(*) FROM cp_inbox",Long.class)).isEqualTo(1);
+            }
+        }finally{peer.stop(0);}
+    }
+    private static void respond(com.sun.net.httpserver.HttpExchange x,ObjectMapper json,Object body)throws java.io.IOException{
+        var bytes=json.writeValueAsBytes(body);x.getResponseHeaders().set("Content-Type","application/json");
+        x.sendResponseHeaders(200,bytes.length);try(var out=x.getResponseBody()){out.write(bytes);}
     }
 
     private Response post(ConfigurableApplicationContext ctx,String path,String token,Object body)throws Exception{
@@ -202,7 +286,7 @@ class PersistedReplayRestartTest {
                 assertThat(a.code()).withFailMessage(a.body()).isEqualTo(201);graph=a.field("$.graph.graphId");root=a.field("$.graph.rootTaskId");
                 assertThat(post(restarted,"/v1/task-graphs:admit-plan",CALLER,Map.of("planId",plan,"submissionKey","restart-plan")).code()).isEqualTo(200);
                 var p=claim(restarted);
-                assertThat(complete(restarted,p,fixtureResult(p)).code()).isEqualTo(200);
+                assertThat(complete(restarted,p,fixtureResult(restarted,p)).code()).isEqualTo(200);
                 assertThat(request(restarted,"GET","/v1/tasks/"+root,CALLER,null).field("$.status")).isEqualTo("COMPLETED");
                 assertThat(request(restarted,"GET","/v1/task-graphs/"+graph,CALLER,null).field("$.planId")).isEqualTo(plan);
                 var db=restarted.getBean(JdbcTemplate.class);
@@ -222,7 +306,7 @@ class PersistedReplayRestartTest {
                 assertThat(proposal.code()).isEqualTo(201);
                 var admission=post(first,"/v1/task-graphs:admit-plan",CALLER,Map.of("planId",proposal.field("$.planId"),"submissionKey","restart-patch"));
                 graph=admission.field("$.graph.graphId");root=admission.field("$.graph.rootTaskId");
-                var p=claim(first);assertThat(complete(first,p,fixtureResult(p)).code()).isEqualTo(200);
+                var p=claim(first);assertThat(complete(first,p,fixtureResult(first,p)).code()).isEqualTo(200);
                 var db=first.getBean(JdbcTemplate.class);
                 retired=db.queryForObject("SELECT control_task_id FROM cp_graph_node WHERE graph_id=? AND node_id='analyze'",String.class,graph);
                 db.update("UPDATE cp_planning_catalog SET enabled=false,revision=revision+1 WHERE action_id='analyze'");
@@ -238,7 +322,7 @@ class PersistedReplayRestartTest {
                 var replay=post(restarted,"/v1/task-graphs/"+graph+":apply-replan",CALLER,Map.of("planId",patchPlan,"expectedGraphRevision",1,"patchKey","restart-patch-1"));
                 assertThat(replay.code()).isEqualTo(200);assertThat(replay.field("$.replayed")).isEqualTo("true");
                 Lease next=claim(restarted);assertThat(next.capabilityId()).isEqualTo(GraphService.ANALYZE_LOCAL);
-                assertThat(complete(restarted,next,fixtureResult(next)).code()).isEqualTo(200);
+                assertThat(complete(restarted,next,fixtureResult(restarted,next)).code()).isEqualTo(200);
                 assertThat(request(restarted,"GET","/v1/tasks/"+root,CALLER,null).field("$.revision")).isEqualTo("4");
                 assertThat(request(restarted,"GET","/v1/tasks/"+root,CALLER,null).field("$.status")).isEqualTo("COMPLETED");
                 var db=restarted.getBean(JdbcTemplate.class);
