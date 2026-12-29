@@ -1,0 +1,192 @@
+openapi: 3.1.0
+info:
+  title: Agent PoC control plane - M1 fixture
+  version: 0.1.0
+  description: Local synthetic proof of concept. Not production authentication or full v0.1 API.
+servers:
+  - url: http://127.0.0.1:8080
+security:
+  - fixtureBearer: []
+paths:
+  /v1/tasks:
+    post:
+      summary: Admit one synthetic task or recover an existing submission
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/CreateTask' }
+      responses:
+        '201':
+          description: Durably accepted
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Admission' }
+        '200':
+          description: Same submission key and intent
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Admission' }
+        '400': { description: Malformed input }
+        '401': { description: Unauthenticated }
+        '403': { description: Admission denied }
+        '409': { description: Key reused with different intent }
+        '422': { description: No compatible capability }
+  /v1/tasks/{taskId}:
+    get:
+      parameters:
+        - name: taskId
+          in: path
+          required: true
+          schema: { type: string }
+      responses:
+        '200':
+          description: Authorized current task
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Task' }
+        '404': { description: Task not found or not visible }
+  /v1/worker-leases:acquire:
+    post:
+      summary: Authorized fixture worker claims one queued task
+      responses:
+        '200':
+          description: Lease and attempt created
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Lease' }
+        '204': { description: Nothing claimable }
+        '403': { description: Not an authorized worker }
+  /v1/executions/{attemptId}/events:
+    post:
+      summary: Submit fixture completion; duplicate identical event is a replay
+      parameters:
+        - name: attemptId
+          in: path
+          required: true
+          schema: { type: string }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/Completion' }
+      responses:
+        '200':
+          description: Recorded or replayed completion
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/CompletionReceipt' }
+        '400': { description: Invalid fixture completion or output }
+        '404': { description: Attempt not visible }
+        '409': { description: Stale lease or inconsistent event }
+  /v1/artifacts/{artifactId}:
+    get:
+      parameters:
+        - name: artifactId
+          in: path
+          required: true
+          schema: { type: string }
+      responses:
+        '200':
+          description: Versioned synthetic result
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Artifact' }
+        '404': { description: Artifact not visible }
+  /v1/inbox:
+    get:
+      responses:
+        '200':
+          description: Authorized result envelopes, including independent delivery acknowledgment
+          content:
+            application/json:
+              schema:
+                type: array
+                items: { $ref: '#/components/schemas/InboxResult' }
+  /v1/inbox/{deliveryId}:ack:
+    post:
+      parameters:
+        - name: deliveryId
+          in: path
+          required: true
+          schema: { type: string }
+      responses:
+        '200':
+          description: Idempotently acknowledged result
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/InboxResult' }
+        '404': { description: Delivery not visible }
+components:
+  securitySchemes:
+    fixtureBearer: { type: http, scheme: bearer, description: Local synthetic fixture token only }
+  schemas:
+    CreateTask:
+      type: object
+      required: [requestedCapabilityId, capabilityVersion, inputArtifactRef, submissionKey]
+      properties:
+        requestedCapabilityId: { type: string, minLength: 1, maxLength: 128 }
+        capabilityVersion: { type: string, minLength: 1, maxLength: 128 }
+        inputArtifactRef: { type: string, example: 'artifact://input-01@v1' }
+        submissionKey: { type: string, minLength: 1, maxLength: 128 }
+    Task:
+      type: object
+      required: [controlTaskId, status, revision, capabilityId, capabilityVersion, inputArtifactRef, resolutionEvidenceId]
+      properties:
+        controlTaskId: { type: string }
+        status: { type: string, enum: [ACCEPTED, RUNNING, COMPLETED] }
+        revision: { type: integer, format: int64 }
+        capabilityId: { type: string }
+        capabilityVersion: { type: string }
+        inputArtifactRef: { type: string }
+        resolutionEvidenceId: { type: string }
+        artifactId: { type: [string, 'null'] }
+    Admission:
+      type: object
+      required: [task, replayed]
+      properties:
+        task: { $ref: '#/components/schemas/Task' }
+        replayed: { type: boolean }
+    Lease:
+      type: object
+      required: [attemptId, controlTaskId, workerId, leaseEpoch, expiresAt, capabilityId, capabilityVersion, inputArtifactRef]
+      properties:
+        attemptId: { type: string }
+        controlTaskId: { type: string }
+        workerId: { type: string }
+        leaseEpoch: { type: integer, format: int64 }
+        expiresAt: { type: string, format: date-time }
+        capabilityId: { type: string }
+        capabilityVersion: { type: string }
+        inputArtifactRef: { type: string }
+    Completion:
+      type: object
+      required: [eventId, leaseEpoch, producerSequence, result]
+      properties:
+        eventId: { type: string, minLength: 1, maxLength: 128 }
+        leaseEpoch: { type: integer, minimum: 1 }
+        producerSequence: { type: integer, const: 1 }
+        result: { type: string, maxLength: 512 }
+    CompletionReceipt:
+      type: object
+      required: [controlTaskId, attemptId, taskRevision, replayed]
+      properties:
+        controlTaskId: { type: string }
+        attemptId: { type: string }
+        taskRevision: { type: integer, format: int64 }
+        replayed: { type: boolean }
+    Artifact:
+      type: object
+      required: [artifactId, version, contents]
+      properties:
+        artifactId: { type: string }
+        version: { type: integer }
+        contents: { type: string }
+    InboxResult:
+      type: object
+      required: [deliveryId, controlTaskId, artifactId, acknowledged]
+      properties:
+        deliveryId: { type: string }
+        controlTaskId: { type: string }
+        artifactId: { type: string }
+        acknowledged: { type: boolean }
